@@ -36,6 +36,7 @@ import type { Config } from './config.js';
 import { APECHAIN_ID, MAINNET_ID, OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, WRAPPED_NATIVE, ZERO_ADDRESS, ZERO_BYTES32, type SupportedChainId } from './constants.js';
 import { native } from './format.js';
 import { revertMessage } from './seaport/fulfill.js';
+import { SELL_BATCH_MAX_FILLS } from './seaport/sell-batch.js';
 import type { PendingTx } from './state.js';
 import { NFT_TRANSFER_ABI, WRAPPED_TRANSFER_ABI } from './transfer-abi.js';
 
@@ -122,6 +123,7 @@ export interface SendTarget {
   to: Address;
 }
 
+/** `orders` of an accept is its number of offers: 1 for a basic fill, the pairs of a match. */
 export interface TxShape {
   kind: TxKind;
   orders: number;
@@ -133,7 +135,7 @@ const GAS_BASE: Record<TxKind, bigint> = {
   wrap: 80_000n,
   cancel: 60_000n,
   buy: 300_000n,
-  accept: 400_000n,
+  accept: 100_000n,
   transfer721: 90_000n,
   transfer1155: 80_000n,
   transfer1155Batch: 60_000n,
@@ -147,7 +149,7 @@ const GAS_PER_ORDER: Record<TxKind, bigint> = {
   wrap: 0n,
   cancel: 40_000n,
   buy: 150_000n,
-  accept: 0n,
+  accept: 300_000n,
   transfer721: 0n,
   transfer1155: 0n,
   transfer1155Batch: 40_000n,
@@ -202,6 +204,44 @@ function assertFillRecipient(name: string, args: readonly unknown[], wallet: Add
   if (!isKey(fulfillerConduitKey, ZERO_BYTES32) && !isKey(fulfillerConduitKey, OPENSEA_CONDUIT_KEY)) throw new TxRefusedError('unknown fulfiller conduit');
 }
 
+interface MatchItemShape {
+  itemType: number;
+  token: string;
+  recipient?: string;
+}
+
+interface MatchOrderShape {
+  parameters: { offerer: string; offer: ReadonlyArray<MatchItemShape>; consideration: ReadonlyArray<MatchItemShape> };
+}
+
+/**
+ * A match is offers of other wallets first, then one seller order of this wallet per offer, and every NFT
+ * in it belongs to a collection the plan trades. A seller order gives exactly one NFT and is paid only in
+ * WETH/WAPE to this wallet, so nothing else can leave the wallet through it. Returns the number of pairs.
+ */
+function assertMatchShape(args: readonly unknown[], wallet: Address, nftContracts: ReadonlySet<string>, currency: string | undefined): number {
+  const orders = Array.isArray(args[0]) ? args[0] as MatchOrderShape[] : [];
+  const pairs = orders.length / 2;
+  if (!Number.isInteger(pairs) || pairs < 1 || pairs > SELL_BATCH_MAX_FILLS) throw new TxRefusedError(`a match needs one seller order per offer, for 1 to ${SELL_BATCH_MAX_FILLS} offers`);
+  const self = wallet.toLowerCase();
+  orders.forEach((order, i) => {
+    const own = order.parameters.offerer.toLowerCase() === self;
+    if (i < pairs && own) throw new TxRefusedError('a match must not fill an offer of this wallet');
+    if (i >= pairs && !own) throw new TxRefusedError('a match with a seller order of another wallet');
+    if (own) {
+      const { offer, consideration } = order.parameters;
+      if (offer.length !== 1 || (offer[0]!.itemType !== 2 && offer[0]!.itemType !== 3)) throw new TxRefusedError('a seller order of a match must give exactly one NFT');
+      if (consideration.length === 0 || consideration.some(item => item.itemType !== 1 || item.token.toLowerCase() !== currency || item.recipient?.toLowerCase() !== self)) {
+        throw new TxRefusedError('a seller order of a match must be paid in WETH/WAPE to this wallet');
+      }
+    }
+    for (const item of [...order.parameters.offer, ...order.parameters.consideration]) {
+      if (item.itemType >= 2 && !nftContracts.has(item.token.toLowerCase())) throw new TxRefusedError('a match with an NFT of a collection outside the plan');
+    }
+  });
+  return pairs;
+}
+
 /**
  * The only transactions this program sends: Seaport fills/cancels (domain-tagged), wrap and an
  * exact (never max) WETH/WAPE approval to Seaport, and setApprovalForAll(OpenSea conduit) on a
@@ -233,6 +273,7 @@ export function assertAllowedTx(tx: TxRequest, nftContracts: ReadonlySet<string>
     if (!kind) throw new TxRefusedError('unknown Seaport function');
     if (!SEAPORT_PAYABLE.has(name) && tx.value !== 0n) throw new TxRefusedError(`${name} must not carry value`);
     assertFillRecipient(name, decoded.args as readonly unknown[], wallet);
+    if (name === 'matchAdvancedOrders') return { kind, orders: assertMatchShape(decoded.args as readonly unknown[], wallet!, nftContracts, WRAPPED_NATIVE[tx.chainId]) };
     const first = (decoded.args as readonly unknown[] | undefined)?.[0];
     const orders = (name === 'fulfillAvailableAdvancedOrders' || name === 'cancel') && Array.isArray(first) ? first.length : 1;
     return { kind, orders };

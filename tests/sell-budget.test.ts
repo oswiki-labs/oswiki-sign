@@ -12,6 +12,7 @@ import { DENY_RULES, isClaudeCode } from '../src/setup.js';
 import { TradeState } from '../src/state.js';
 import vectors from './fixtures/seaport-vectors.json' with { type: 'json' };
 import { COLLECTION, confirmIdOf, ETH, flat, fulfilledLog, harness, listingRequirements, OTHER_SELLER, TEST_ADDRESS, type Harness } from './helpers.js';
+import { SB_CONTRACT, SB_NOW_MS, SB_TOKENS, sellBatchFillLogs, setupSellBatch } from './sell-batch-helpers.js';
 
 function setupListing(h: Harness, options: { floor?: number | null; tokens?: number } = {}) {
   for (let id = 1; id <= (options.tokens ?? 60); id++) h.chain.owners.set(`${COLLECTION}:${id}`, TEST_ADDRESS);
@@ -187,6 +188,68 @@ describe('sell-side daily budgets: accepted offers', () => {
     const refused = await tight.call('preview_accept_offer', { chainId: 1, bidId: tightBid, tokenId: '1' });
     expect(refused.isError).toBe(true);
     expect(refused.text).toMatch(/plus 0\.2 ETH would exceed 0\.1 ETH \(OSWIKI_DAILY_MAX_BELOW_FLOOR_ETH/);
+  });
+});
+
+describe('sell-side daily budgets: batches sold into offers', () => {
+  const sell = { chainId: 1, contract: SB_CONTRACT, tokenIds: SB_TOKENS };
+  const batchHarness = (env: Record<string, string>) => harness({ now: SB_NOW_MS, env, logsFor: tx => (tx.to === SEAPORT_ADDRESS ? sellBatchFillLogs() : []) });
+
+  it('counts every NFT on its own: its gap to the floor, its offer and one trade each', async () => {
+    const h = batchHarness({ OSWIKI_MAX_BUY_ETH: '1' });
+    setupSellBatch(h, { floor: 0.95 });
+    const preview = await h.call('preview_sell_into_offers', sell);
+    expect(preview.isError).toBe(false);
+    expect(flat(preview.text)).toContain('0.211 ETH below the floor, counted toward today\'s below-floor budget.');
+    expect(flat(preview.text)).toContain('Today on Ethereum after this: below floor 0.789 ETH of 1 ETH left; selling 7.311 ETH of 10 ETH left.');
+    expect((await h.call('execute', { confirmId: confirmIdOf(preview.text) })).isError).toBe(false);
+    expect(h.ctx.state.tradesToday()).toBe(3);
+    expect(h.ctx.state.belowFloorToday(1)).toBe(211n * ETH / 1000n);
+    expect(h.ctx.state.soldToday(1)).toBe(2689n * ETH / 1000n);
+  });
+
+  it('refuses a batch over the below-floor budget or the daily sell cap at preview', async () => {
+    const tight = batchHarness({ OSWIKI_MAX_BUY_ETH: '1', OSWIKI_DAILY_MAX_BELOW_FLOOR_ETH: '0.2' });
+    setupSellBatch(tight, { floor: 0.95 });
+    const refused = await tight.call('preview_sell_into_offers', sell);
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toMatch(/plus 0\.211 ETH would exceed 0\.2 ETH \(OSWIKI_DAILY_MAX_BELOW_FLOOR_ETH/);
+    expect(tight.handler.store.size).toBe(0);
+
+    const capped = batchHarness({ OSWIKI_MAX_BUY_ETH: '1', OSWIKI_DAILY_MAX_SELL_ETH: '2.5' });
+    setupSellBatch(capped, { floor: 0.7 });
+    expect((await capped.call('preview_sell_into_offers', sell)).text).toMatch(/Daily sell limit on Ethereum: 0 ETH listed or sold today plus 2\.689 ETH would exceed 2\.5 ETH \(OSWIKI_DAILY_MAX_SELL_ETH/);
+    expect((await capped.call('preview_sell_into_offers', { ...sell, tokenIds: ['201', '205'] })).isError).toBe(false);
+
+    const off = batchHarness({ OSWIKI_MAX_BUY_ETH: '' });
+    setupSellBatch(off, { floor: 0.95 });
+    expect((await off.call('preview_sell_into_offers', sell)).text).toMatch(/Selling below the floor on Ethereum is off: this gives up 0\.211 ETH below the floor/);
+    const atFloor = batchHarness({ OSWIKI_MAX_BUY_ETH: '' });
+    setupSellBatch(atFloor, { floor: 0.7 });
+    expect((await atFloor.call('preview_sell_into_offers', sell)).isError).toBe(false);
+  });
+
+  it('enforces the budgets and the trade count again at execute, per NFT', async () => {
+    const h = batchHarness({ OSWIKI_MAX_BUY_ETH: '1', OSWIKI_DAILY_MAX_BELOW_FLOOR_ETH: '0.3' });
+    setupSellBatch(h, { floor: 0.95 });
+    const first = await h.call('preview_sell_into_offers', sell);
+    const second = await h.call('preview_sell_into_offers', sell);
+    expect((await h.call('execute', { confirmId: confirmIdOf(first.text) })).isError).toBe(false);
+    const blocked = await h.call('execute', { confirmId: confirmIdOf(second.text) });
+    expect(blocked.isError).toBe(true);
+    expect(blocked.text).toMatch(/0\.211 ETH given up below the floor today plus 0\.211 ETH would exceed 0\.3 ETH/);
+    expect(h.chain.sent).toHaveLength(1);
+
+    const few = batchHarness({ OSWIKI_MAX_BUY_ETH: '1', OSWIKI_MAX_TRADES_PER_DAY: '2' });
+    setupSellBatch(few, { floor: 0.7 });
+    const preview = await few.call('preview_sell_into_offers', sell);
+    const result = await few.call('execute', { confirmId: confirmIdOf(preview.text) });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/Daily trade limit reached: 0 of 2 used today and this needs 3 more/);
+    expect(few.chain.sent).toHaveLength(0);
+    const pair = await few.call('preview_sell_into_offers', { ...sell, tokenIds: ['201', '205'] });
+    expect((await few.call('execute', { confirmId: confirmIdOf(pair.text) })).isError).toBe(false);
+    expect(few.ctx.state.tradesToday()).toBe(2);
   });
 });
 

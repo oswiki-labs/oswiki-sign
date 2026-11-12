@@ -12,6 +12,7 @@ import {
   SEAPORT_CANCEL_ABI,
   withDomainTag,
   WRAPPED_NATIVE_ABI,
+  type SeaportAdvancedOrder,
 } from '../src/abi.js';
 import { assertAllowedTx, TxRefusedError } from '../src/chain.js';
 import { OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, WRAPPED_NATIVE, ZERO_ADDRESS, ZERO_BYTES32 } from '../src/constants.js';
@@ -30,6 +31,7 @@ import { usableOpenSeaTerms } from '../src/seaport/opensea.js';
 import { buildListingOrder } from '../src/seaport/order.js';
 import vectors from './fixtures/seaport-vectors.json' with { type: 'json' };
 import { COLLECTION, listingRequirements, MAINNET_FEE_RECIPIENT, TEST_ADDRESS } from './helpers.js';
+import { SB_CONTRACT, SB_SELLER, sellBatchVectors, shapePair } from './sell-batch-helpers.js';
 
 const ONE_ETH = 10n ** 18n;
 
@@ -256,10 +258,92 @@ describe('fill recipient check', () => {
   });
 
   it('checks the accept paths: match proceeds to this wallet, basic orders only through known conduits', () => {
-    expect(assertAllowedTx(seaport(encodeMatchAdvancedOrders([order], [], [], TEST_ADDRESS), 0n), new Set(), undefined, TEST_ADDRESS).kind).toBe('accept');
-    expect(() => assertAllowedTx(seaport(encodeMatchAdvancedOrders([order], [], [], FOREIGN), 0n), new Set(), undefined, TEST_ADDRESS)).toThrow(/proceeds would go to another wallet/);
-    expect(assertAllowedTx(seaport(basic(OPENSEA_CONDUIT_KEY), 0n), new Set(), undefined, TEST_ADDRESS).kind).toBe('accept');
+    const pair = shapePair(FOREIGN, TEST_ADDRESS, COLLECTION);
+    expect(assertAllowedTx(seaport(encodeMatchAdvancedOrders(pair, [], [], TEST_ADDRESS), 0n), new Set([COLLECTION]), undefined, TEST_ADDRESS)).toEqual({ kind: 'accept', orders: 1 });
+    expect(() => assertAllowedTx(seaport(encodeMatchAdvancedOrders(pair, [], [], FOREIGN), 0n), new Set([COLLECTION]), undefined, TEST_ADDRESS)).toThrow(/proceeds would go to another wallet/);
+    expect(assertAllowedTx(seaport(basic(OPENSEA_CONDUIT_KEY), 0n), new Set(), undefined, TEST_ADDRESS)).toEqual({ kind: 'accept', orders: 1 });
     expect(assertAllowedTx(seaport(basic(ZERO_BYTES32), 0n), new Set(), undefined, TEST_ADDRESS).kind).toBe('accept');
     expect(() => assertAllowedTx(seaport(basic(`0x${'ab'.repeat(32)}`), 0n), new Set(), undefined, TEST_ADDRESS)).toThrow(/unknown fulfiller conduit/);
+  });
+});
+
+describe('match shape check', () => {
+  const FOREIGN = '0x1111111111111111111111111111111111111111' as Address;
+  const OUTSIDE = '0x2222222222222222222222222222222222222222' as Address;
+  const nft = new Set<string>([COLLECTION]);
+  const match = (orders: SeaportAdvancedOrder[], recipient: Address = TEST_ADDRESS) => ({ chainId: 1 as const, to: SEAPORT_ADDRESS, data: encodeMatchAdvancedOrders(orders, [], [], recipient), value: 0n });
+  const pairs = (count: number, offerer: Address = FOREIGN, seller: Address = TEST_ADDRESS, token: Address = COLLECTION) => {
+    const all = Array.from({ length: count }, (_, i) => shapePair(offerer, seller, token, BigInt(i + 1)));
+    return [...all.map(([offer]) => offer), ...all.map(([, mirror]) => mirror)];
+  };
+  const refused = (orders: SeaportAdvancedOrder[], contracts: ReadonlySet<string> = nft) => () => assertAllowedTx(match(orders), contracts, undefined, TEST_ADDRESS);
+
+  it('counts the pairs of a batch: offers first, then this wallet\'s seller orders', () => {
+    expect(assertAllowedTx(match(pairs(1)), nft, undefined, TEST_ADDRESS)).toEqual({ kind: 'accept', orders: 1 });
+    expect(assertAllowedTx(match(pairs(5)), nft, undefined, TEST_ADDRESS)).toEqual({ kind: 'accept', orders: 5 });
+    expect(assertAllowedTx(match(pairs(20)), nft, undefined, TEST_ADDRESS)).toEqual({ kind: 'accept', orders: 20 });
+  });
+
+  it('refuses a match without one seller order per offer, or above 20 pairs', () => {
+    expect(refused([])).toThrow(/one seller order per offer/);
+    expect(refused(pairs(1).slice(0, 1))).toThrow(/one seller order per offer/);
+    expect(refused(pairs(2).slice(0, 3))).toThrow(/one seller order per offer/);
+    expect(refused(pairs(21))).toThrow(/one seller order per offer/);
+  });
+
+  it('refuses a seller order of another wallet and an offer of this wallet', () => {
+    const [offer, mirror] = shapePair(FOREIGN, TEST_ADDRESS, COLLECTION);
+    const [, foreignMirror] = shapePair(FOREIGN, FOREIGN, COLLECTION, 2n);
+    const [ownOffer, ownMirror] = shapePair(TEST_ADDRESS, TEST_ADDRESS, COLLECTION, 2n);
+    expect(refused([offer, foreignMirror])).toThrow(/seller order of another wallet/);
+    expect(refused([offer, offer, mirror, foreignMirror])).toThrow(/seller order of another wallet/);
+    expect(refused([mirror, offer])).toThrow(TxRefusedError);
+    expect(refused([ownOffer, ownMirror])).toThrow(/must not fill an offer of this wallet/);
+    expect(refused([offer, ownOffer, mirror, ownMirror])).toThrow(/must not fill an offer of this wallet/);
+  });
+
+  it('refuses a seller order that gives anything but one NFT, or is not paid in WETH to this wallet', () => {
+    const [offer, mirror] = shapePair(FOREIGN, TEST_ADDRESS, COLLECTION);
+    const [nftItem] = mirror.parameters.offer;
+    const [payment] = mirror.parameters.consideration;
+    const seller = (parameters: Partial<SeaportAdvancedOrder['parameters']>): SeaportAdvancedOrder => ({ ...mirror, parameters: { ...mirror.parameters, ...parameters } });
+    const weth = { ...nftItem!, itemType: 1, token: payment!.token, identifierOrCriteria: 0n, startAmount: 5n, endAmount: 5n };
+
+    expect(refused([offer, seller({ offer: [weth] })])).toThrow(/must give exactly one NFT/);
+    expect(refused([offer, seller({ offer: [nftItem!, weth] })])).toThrow(/must give exactly one NFT/);
+    expect(refused([offer, seller({ offer: [nftItem!, { ...nftItem!, identifierOrCriteria: 2n }] })])).toThrow(/must give exactly one NFT/);
+    expect(refused([offer, seller({ offer: [] })])).toThrow(/must give exactly one NFT/);
+    expect(refused([offer, seller({ offer: [{ ...nftItem!, itemType: 4 }] })])).toThrow(/must give exactly one NFT/);
+
+    expect(refused([offer, seller({ consideration: [{ ...payment!, recipient: FOREIGN }] })])).toThrow(/paid in WETH\/WAPE to this wallet/);
+    expect(refused([offer, seller({ consideration: [{ ...payment!, token: OUTSIDE }] })])).toThrow(/paid in WETH\/WAPE to this wallet/);
+    expect(refused([offer, seller({ consideration: [{ ...payment!, itemType: 0 }] })])).toThrow(/paid in WETH\/WAPE to this wallet/);
+    expect(refused([offer, seller({ consideration: [payment!, { ...payment!, recipient: FOREIGN }] })])).toThrow(/paid in WETH\/WAPE to this wallet/);
+    expect(refused([offer, seller({ consideration: [] })])).toThrow(/paid in WETH\/WAPE to this wallet/);
+    expect(refused([offer, seller({ consideration: [payment!, { ...payment!, startAmount: 1n, endAmount: 1n }] })])).not.toThrow();
+  });
+
+  it('refuses a match that touches an NFT of a collection outside the plan', () => {
+    expect(refused(pairs(2), new Set())).toThrow(/collection outside the plan/);
+    expect(refused(pairs(2, FOREIGN, TEST_ADDRESS, OUTSIDE))).toThrow(/collection outside the plan/);
+    const [offer, mirror] = shapePair(FOREIGN, TEST_ADDRESS, COLLECTION);
+    const [strayOffer, strayMirror] = shapePair(FOREIGN, TEST_ADDRESS, OUTSIDE, 2n);
+    expect(refused([offer, strayOffer, mirror, shapePair(FOREIGN, TEST_ADDRESS, COLLECTION, 2n)[1]])).toThrow(/collection outside the plan/);
+    expect(refused([offer, shapePair(FOREIGN, TEST_ADDRESS, COLLECTION, 2n)[0], mirror, strayMirror])).toThrow(/collection outside the plan/);
+    expect(refused([offer, strayOffer, mirror, strayMirror], new Set([COLLECTION, OUTSIDE]))).not.toThrow();
+  });
+
+  it('keeps the recipient, value and tag rules for a batch', () => {
+    expect(() => assertAllowedTx(match(pairs(3), FOREIGN), nft, undefined, TEST_ADDRESS)).toThrow(/proceeds would go to another wallet/);
+    expect(() => assertAllowedTx({ ...match(pairs(3)), value: 1n }, nft, undefined, TEST_ADDRESS)).toThrow(/must not carry value/);
+    expect(() => assertAllowedTx({ ...match(pairs(3)), data: match(pairs(3)).data.slice(0, -8) as Hex }, nft, undefined, TEST_ADDRESS)).toThrow(/tag/);
+    expect(() => assertAllowedTx(match(pairs(3)), nft)).toThrow(/without a known wallet/);
+  });
+
+  it('classifies the pinned mixed batch for its seller as 3 pairs', () => {
+    const tx = { chainId: 1 as const, to: SEAPORT_ADDRESS, data: sellBatchVectors.expected.calldata as Hex, value: 0n };
+    expect(assertAllowedTx(tx, new Set([SB_CONTRACT]), undefined, SB_SELLER)).toEqual({ kind: 'accept', orders: 3 });
+    expect(() => assertAllowedTx(tx, new Set([SB_CONTRACT]), undefined, TEST_ADDRESS)).toThrow(/proceeds would go to another wallet/);
+    expect(() => assertAllowedTx(tx, nft, undefined, SB_SELLER)).toThrow(/collection outside the plan/);
   });
 });

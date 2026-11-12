@@ -10,6 +10,7 @@ import { hashOrderComponents } from '../src/seaport/sign.js';
 import { CARD_TRAILER, dialogHeadline, type HumanConfirmer } from '../src/server.js';
 import vectors from './fixtures/seaport-vectors.json' with { type: 'json' };
 import { COLLECTION, confirmIdOf, ETH, fulfilledLog, harness, listingRequirements, MAINNET_FEE_RECIPIENT, OTHER_SELLER, ROYALTY_RECIPIENT, TEST_ADDRESS, type Harness } from './helpers.js';
+import { SB_CONTRACT, SB_NAME, SB_NOW_MS, SB_TOKENS, setupSellBatch } from './sell-batch-helpers.js';
 
 const NOW = Date.parse('2026-10-10T12:00:00Z');
 const askId = `oswiki-${vectors.orders.erc721.orderHash}`;
@@ -241,6 +242,72 @@ describe('approval cards', () => {
       'You receive  0.94 WETH',
       `⚠ Royalty ${UNVERIFIED_ROYALTY_LABEL}.`,
     ]);
+  });
+
+  it('sell into offers: one block per NFT, the totals once, what is left out and that it is one transaction', async () => {
+    const h = harness({ now: SB_NOW_MS });
+    setupSellBatch(h, { held: [...SB_TOKENS, '999'] });
+    const dialog = recorder();
+    h.handler.confirmer = dialog;
+    const preview = await h.call('preview_sell_into_offers', { chainId: 1, contract: SB_CONTRACT, tokenIds: [...SB_TOKENS, '999'] });
+    expect(preview.isError).toBe(false);
+    const card = cardOf(preview.text);
+    print('sell into offers', card);
+    const lines = card.split('\n');
+    expect(lines[0]).toBe('APPROVE SALE OF 3 NFTS · Ethereum · cannot be undone');
+    expect(lines.slice(1, 5)).toEqual([
+      CARD_RULE,
+      `Sell 3 ${SB_NAME} NFTs`,
+      '  Into offers, in one transaction: all 3',
+      '  sell together, or none of them.',
+    ]);
+    expect(lines.slice(5, 15)).toEqual([
+      CARD_RULE,
+      '#201 → OSWiki · offer on this token',
+      `  0xf39f…2266 offers${' '.repeat(18)}1 WETH`,
+      `  You receive for #201${' '.repeat(13)}0.94 WETH`,
+      '#200 → OpenSea · offer on this token',
+      `  0x2a7a…bbbe offers${' '.repeat(14)}0.789 WETH`,
+      `  You receive for #200${' '.repeat(10)}0.78111 WETH`,
+      '#205 → OSWiki · collection offer',
+      `  0xf39f…2266 offers${' '.repeat(16)}0.9 WETH`,
+      `  You receive for #205${' '.repeat(12)}0.846 WETH`,
+    ]);
+    expect(card).toMatch(/\nOffers total +2\.689 WETH\n {2}OSWiki fee 1% +−0\.019 WETH\n {2}Royalty 5% → 0x0000…dead +−0\.095 WETH\n/);
+    expect(card).toMatch(/\n {2}OpenSea fees and royalties +−0\.00789 WETH\nYou receive +2\.56711 WETH\n/);
+    expect(card).toMatch(/\nNot part of this sale \(1 NFT\):\n {2}#999: no offer\n/);
+    expect(card).toContain('✓ Simulated just now');
+    expect(detailsOf(card)).toBe(`Details: Seaport 0x0000…b395 · collection ${shortHex(SB_CONTRACT)}`);
+    expect(lines.slice(1).every(line => line.length <= CARD_WIDTH)).toBe(true);
+    expect(card).not.toMatch(/the user|confirmId|execute/);
+
+    await h.call('execute', { confirmId: confirmIdOf(preview.text) });
+    expect(dialog.asked[0]!.message).toBe(card);
+    expect(dialog.asked[0]!.title).toBe('Sell all of these for the amounts shown');
+    expect(dialogHeadline(card).split('\n')).toEqual([
+      'APPROVE SALE OF 3 NFTS · Ethereum · cannot be undone',
+      `Sell 3 ${SB_NAME} NFTs`,
+      'You receive for #201  0.94 WETH',
+      'You receive for #200  0.78111 WETH',
+      'You receive for #205  0.846 WETH',
+      'Offers total  2.689 WETH',
+      'You receive  2.56711 WETH',
+      `⚠ Royalty ${UNVERIFIED_ROYALTY_LABEL}.`,
+    ]);
+  });
+
+  it('sell into offers: a single NFT reads as one sale', async () => {
+    const h = harness({ now: SB_NOW_MS });
+    setupSellBatch(h);
+    const card = cardOf((await h.call('preview_sell_into_offers', { chainId: 1, contract: SB_CONTRACT, tokenIds: ['205'] })).text);
+    print('sell into offers (1)', card);
+    const lines = card.split('\n');
+    expect(lines[0]).toBe('APPROVE SALE · Ethereum · cannot be undone');
+    expect(lines.slice(2, 5)).toEqual([`Sell 1 ${SB_NAME} NFT`, '  Into an offer, in one transaction.', CARD_RULE]);
+    expect(card).toMatch(/\nOffer +0\.9 WETH\n {2}OSWiki fee 1% +−0\.009 WETH\n {2}Royalty 5% → 0x0000…dead +−0\.045 WETH\n/);
+    expect(card).toMatch(/\nYou receive +0\.846 WETH\n/);
+    expect(card).not.toContain('OpenSea fees and royalties');
+    expect(card).not.toContain('Not part of this sale');
   });
 
   it('cancel: plain words for each order with collection, token and price', async () => {

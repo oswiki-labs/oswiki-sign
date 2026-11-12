@@ -9,7 +9,7 @@ import { custom, encodeFunctionData, type Hex } from 'viem';
 import { mainnet } from 'viem/chains';
 import { describe, expect, it, vi } from 'vitest';
 
-import { NFT_ABI, WRAPPED_NATIVE_ABI } from '../src/abi.js';
+import { encodeMatchAdvancedOrders, NFT_ABI, WRAPPED_NATIVE_ABI } from '../src/abi.js';
 import { assertAllowedTx, assertNoPendingTx, createChains, gasLimitCap, networkFee, PendingTxError, sendGuardedTx, TxRefusedError, type PendingTracker } from '../src/chain.js';
 import { loadConfig } from '../src/config.js';
 import { OPENSEA_CONDUIT_ADDRESS, SEAPORT_ADDRESS, WRAPPED_NATIVE } from '../src/constants.js';
@@ -23,6 +23,7 @@ import { SettingsStore } from '../src/settings.js';
 import { LOCK_STALE_MS, StateLockError, TradeState, type PendingTx } from '../src/state.js';
 import vectors from './fixtures/seaport-vectors.json' with { type: 'json' };
 import { cancelLogs, COLLECTION, confirmIdOf, ETH, fulfilledLog, harness, MAINNET_FEE_RECIPIENT, makeTransport, newChainState, OTHER_SELLER, TEST_ADDRESS, TEST_KEY, testKeyFile, type Harness } from './helpers.js';
+import { shapePair } from './sell-batch-helpers.js';
 
 const NOW = Date.parse('2026-10-10T12:00:00Z');
 const vectorAskId = `oswiki-${vectors.orders.erc721.orderHash}`;
@@ -585,6 +586,30 @@ describe('gas and fee caps (M1)', () => {
     expect(gasLimitCap(1, { kind: 'buy', orders: 2 })).toBe(600_000n);
     expect(gasLimitCap(1, { kind: 'accept', orders: 1 })).toBe(400_000n);
     expect(gasLimitCap(33139, { kind: 'approve', orders: 1 })).toBe(200_000n);
+  });
+
+  it('scales the accept cap with the pairs of a batch and keeps one pair at the single-accept cap', () => {
+    expect(gasLimitCap(1, { kind: 'accept', orders: 0 })).toBe(400_000n);
+    expect(gasLimitCap(1, { kind: 'accept', orders: 2 })).toBe(700_000n);
+    expect(gasLimitCap(1, { kind: 'accept', orders: 5 })).toBe(1_600_000n);
+    expect(gasLimitCap(1, { kind: 'accept', orders: 20 })).toBe(6_100_000n);
+    expect(gasLimitCap(33139, { kind: 'accept', orders: 1 })).toBe(800_000n);
+    expect(gasLimitCap(33139, { kind: 'accept', orders: 20 })).toBe(12_200_000n);
+  });
+
+  it('refuses a batch whose gas estimate is above the cap for its pairs and sends one within it', async () => {
+    const batch = (count: number) => {
+      const pairs = Array.from({ length: count }, (_, i) => shapePair(OTHER_SELLER, TEST_ADDRESS, COLLECTION, BigInt(i + 1)));
+      return { chainId: 1 as const, to: SEAPORT_ADDRESS, data: encodeMatchAdvancedOrders([...pairs.map(([offer]) => offer), ...pairs.map(([, mirror]) => mirror)], [], [], TEST_ADDRESS), value: 0n };
+    };
+    const { state, wallet, chains } = chainsWith({}, 1_000_000n);
+    const nft = new Set<string>([COLLECTION]);
+    await expect(sendGuardedTx(chains, wallet.account, batch(1), nft)).rejects.toThrow(/gas estimate of 1000000 is above the accept limit of 400000/);
+    await expect(sendGuardedTx(chains, wallet.account, batch(2), nft)).rejects.toThrow(/gas estimate of 1000000 is above the accept limit of 700000/);
+    expect(state.sent).toHaveLength(0);
+    await expect(sendGuardedTx(chains, wallet.account, batch(5), nft)).resolves.toMatchObject({ hash: expect.stringMatching(/^0x[0-9a-f]{64}$/) });
+    expect(state.sent).toHaveLength(1);
+    expect(state.sent[0]!.to).toBe(SEAPORT_ADDRESS);
   });
 
   it('refuses a gas estimate above the cap for its kind', async () => {

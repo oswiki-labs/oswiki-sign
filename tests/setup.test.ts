@@ -139,7 +139,7 @@ describe('confirm store', () => {
 describe('tool definitions', () => {
   it('exposes the planned tools with strict schemas and the confirmation flow', () => {
     const tools = toolDefinitions();
-    expect(tools.map(tool => tool.name)).toEqual(['wallet_status', 'my_listings', 'my_offers', 'preview_listing', 'preview_buy', 'preview_cancel', 'preview_offer', 'preview_accept_offer', 'preview_transfer', 'preview_unwrap', 'execute', 'update_limits']);
+    expect(tools.map(tool => tool.name)).toEqual(['wallet_status', 'my_listings', 'my_offers', 'preview_listing', 'preview_buy', 'preview_cancel', 'preview_offer', 'preview_accept_offer', 'preview_sell_into_offers', 'preview_transfer', 'preview_unwrap', 'execute', 'update_limits']);
     for (const tool of tools) expect(tool.inputSchema.additionalProperties).toBe(false);
     const listing = tools.find(tool => tool.name === 'preview_listing')!;
     expect(listing.description).toMatch(/do NOT guess, do NOT use 0/);
@@ -149,15 +149,39 @@ describe('tool definitions', () => {
     expect(SERVER_INSTRUCTIONS).toMatch(/that dialog is the confirmation, so do not ask in the chat first/);
   });
 
-  it('offers allowNoFloor only on listing and accept, and tells the AI about the dialog', () => {
+  it('offers allowNoFloor only on listing, accept and selling into offers, and tells the AI about the dialog', () => {
     const tools = toolDefinitions();
     const props = (name: string) => (tools.find(tool => tool.name === name)!.inputSchema.properties ?? {}) as Record<string, { type?: string; description?: string }>;
     expect(props('preview_listing').allowNoFloor).toMatchObject({ type: 'boolean', description: 'only when the user explicitly confirmed listing/accepting without any floor reference' });
     expect(props('preview_accept_offer').allowNoFloor?.type).toBe('boolean');
+    expect(props('preview_sell_into_offers').allowNoFloor?.type).toBe('boolean');
     expect(props('preview_buy').allowNoFloor).toBeUndefined();
     expect(SERVER_INSTRUCTIONS).toMatch(/oswiki-sign shows the user its own dialog with the exact preview/);
     expect(tools.find(tool => tool.name === 'execute')).toMatchObject({ _meta: { 'anthropic/requiresUserInteraction': true } });
     expect(tools.find(tool => tool.name === 'preview_buy')).not.toHaveProperty('_meta');
+  });
+});
+
+describe('selling into offers as a tool', () => {
+  it('takes one collection with exact token ids, a count or all, capped at 20', () => {
+    const tool = toolDefinitions().find(entry => entry.name === 'preview_sell_into_offers')!;
+    const props = tool.inputSchema.properties as Record<string, { type?: string; maxItems?: number; maximum?: number }>;
+    expect(Object.keys(props).sort()).toEqual(['all', 'allowNoFloor', 'chainId', 'collection', 'contract', 'count', 'tokenIds']);
+    expect(tool.inputSchema.required).toEqual(['chainId']);
+    expect(props.tokenIds).toMatchObject({ type: 'array', maxItems: 20 });
+    expect(props.count).toMatchObject({ type: 'integer', maximum: 20 });
+    expect(tool.description).toMatch(/ONE collection into offers in ONE transaction/);
+    expect(tool.description).toMatch(/OSWiki or OpenSea offer that pays this wallet the most/);
+    expect(tool.description).toMatch(/sells all of them or none/);
+    expect(tool.description).toMatch(/For one OSWiki offer or an ERC-1155 token use preview_accept_offer/);
+  });
+
+  it('is named in the server instructions of every mode next to the single accept', () => {
+    for (const mode of ['human', 'ai', 'off'] as const) {
+      const instructions = serverInstructions(mode);
+      expect(instructions).toContain('preview_sell_into_offers sells several ERC-721 NFTs of one collection into the best OSWiki or OpenSea offers in one all-or-nothing transaction; preview_accept_offer stays for one OSWiki offer or an ERC-1155 token.');
+      expect(instructions).toContain('preview_sell_into_offers { collection, tokenIds | count | all }');
+    }
   });
 });
 
@@ -192,7 +216,7 @@ describe('confirmation modes', () => {
     const tools = toolDefinitions('off');
     expect(tools.find(tool => tool.name === 'execute')).not.toHaveProperty('_meta');
     expect(tools.find(tool => tool.name === 'execute')!.description).toContain(OFF_RULE);
-    for (const name of ['preview_listing', 'preview_buy', 'preview_cancel', 'preview_offer', 'preview_accept_offer']) {
+    for (const name of ['preview_listing', 'preview_buy', 'preview_cancel', 'preview_offer', 'preview_accept_offer', 'preview_sell_into_offers']) {
       const description = tools.find(tool => tool.name === name)!.description;
       expect(description, name).toMatch(/Confirmation is off: execute when the user asked for this trade or a standing instruction covers it/);
       expect(description, name).not.toMatch(/confirmation before execute|ask them to confirm before calling execute/);

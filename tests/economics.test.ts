@@ -427,6 +427,21 @@ describe('L4: server text is whitelisted', () => {
     expect(cleanSymbol('APE')).toBe('APE');
   });
 
+  it('keeps swap mirrors and swaps the seller paid into out of the sale references', async () => {
+    const price = { amount: 1, currency: 'ETH' };
+    const client = api({
+      '/v1/sales': [
+        { tokenId: '1', price },
+        { tokenId: '2', price, mirror: false, swap: null },
+        { tokenId: '3', price, mirror: true, swap: { cash: 'none', mirror: true } },
+        { tokenId: '4', price, mirror: false, swap: { cash: 'paid', mirror: false } },
+        { tokenId: '5', price, mirror: false, swap: { cash: 'received', mirror: false } },
+        { tokenId: '6', price, mirror: 'true', swap: 'paid' },
+      ],
+    });
+    expect((await client.sales(1, COLLECTION)).map(sale => sale.tokenId)).toEqual(['1', '2', '5', '6']);
+  });
+
   it('keeps a foreign-currency or malformed last sale out of the price references', () => {
     const check = checkListingPrice({
       floor: { wei: null, unavailable: false, warning: null },

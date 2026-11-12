@@ -7,7 +7,7 @@ import { Card, percentLabel, shortHex, type CardPreview } from '../format-card.j
 import { findOfferFulfilledEvent, orderHashFromAskId, revertMessage } from '../seaport/fulfill.js';
 import { readConduitApproval, readOnchainRoyalty, readSeaportCounter, royaltySourceLabel, UNVERIFIED_ROYALTY_LABEL, verifyRoyalty, type VerifiedRoyalty } from '../seaport/listing.js';
 import { assertOswikiSeaportOffer, encodeOfferAccept, type GuardedOfferAccept } from '../seaport/offer.js';
-import { SEAPORT_ITEM_TYPE, type OfferKind } from '../seaport/order.js';
+import { SEAPORT_ITEM_TYPE, type OfferKind, type SeaportConsiderationItem } from '../seaport/order.js';
 import { ADDRESS_RE, assertCollectionAllowed, assertHolds, chainOf, GuardError, me, ORDER_ID_RE, probeConduit, setApprovalData, TOKEN_ID_RE, type Ctx } from './common.js';
 import { applyMinFloor, belowFloor, belowFloorLabel, fetchFloor } from './references.js';
 import { afterSends, txStep } from './tx-steps.js';
@@ -28,18 +28,25 @@ export interface AcceptPlan {
   belowFloorWei: bigint;
 }
 
-function royaltyLeg(guarded: GuardedOfferAccept, chainId: SupportedChainId): { recipient: Address | null; wei: bigint } {
+/** A guarded OSWiki bid as the royalty check reads it: the collection, the bid's consideration and the offer amount. */
+export interface RoyaltySubject {
+  contract: Address;
+  consideration: SeaportConsiderationItem[];
+  offerWei: bigint;
+}
+
+export function royaltyLeg(consideration: SeaportConsiderationItem[], chainId: SupportedChainId): { recipient: Address | null; wei: bigint } {
   const fee = getOswikiFeeRecipient(chainId).toLowerCase();
-  const leg = guarded.bidOrder.consideration.slice(1).find(entry => entry.recipient !== fee);
+  const leg = consideration.slice(1).find(entry => entry.recipient !== fee);
   return leg ? { recipient: leg.recipient.toLowerCase() as Address, wei: leg.startAmount } : { recipient: null, wei: 0n };
 }
 
 /** The bidder's royalty leg comes out of the seller's payout: ERC-2981 when the collection has it, else labelled unverified and capped. */
-async function checkAcceptRoyalty(ctx: Ctx, chainId: SupportedChainId, guarded: GuardedOfferAccept, tokenId: string): Promise<VerifiedRoyalty> {
-  const leg = royaltyLeg(guarded, chainId);
+export async function checkAcceptRoyalty(ctx: Ctx, chainId: SupportedChainId, bid: RoyaltySubject, tokenId: string): Promise<VerifiedRoyalty> {
+  const leg = royaltyLeg(bid.consideration, chainId);
   if (leg.recipient === null || leg.wei === 0n) return { recipient: null, wei: 0n, source: 'none' };
-  const onchain = await readOnchainRoyalty(ctx.chains.client(chainId), guarded.contract, tokenId, guarded.amounts.offerWei);
-  return verifyRoyalty({ recipient: leg.recipient, wei: leg.wei, totalWei: guarded.amounts.offerWei, quantity: 1n }, onchain, null, (reason) => {
+  const onchain = await readOnchainRoyalty(ctx.chains.client(chainId), bid.contract, tokenId, bid.offerWei);
+  return verifyRoyalty({ recipient: leg.recipient, wei: leg.wei, totalWei: bid.offerWei, quantity: 1n }, onchain, null, (reason) => {
     throw new GuardError(`The offer's royalty did not pass a safety check (${reason}). Nothing was sent.`);
   }, false);
 }
@@ -78,7 +85,7 @@ export async function previewAcceptOffer(ctx: Ctx, input: { chainId: number; bid
   ]);
   if (probe === 'blocked') throw new GuardError('This collection blocks transfers through the OpenSea conduit, so the offer cannot be accepted here.');
   const floorNote = applyMinFloor(floor, guarded.amounts.sellerNetWei, ctx.config.minListFloorPct, chainId, 'Your payout from this offer', input.allowNoFloor === true);
-  const royalty = await checkAcceptRoyalty(ctx, chainId, guarded, input.tokenId);
+  const royalty = await checkAcceptRoyalty(ctx, chainId, { contract: guarded.contract, consideration: guarded.bidOrder.consideration, offerWei: guarded.amounts.offerWei }, input.tokenId);
 
   if (approved) {
     try {
@@ -137,7 +144,7 @@ export async function executeAcceptOffer(ctx: Ctx, plan: AcceptPlan, commit: () 
   const { chainId } = plan;
   if (plan.wallet !== me(ctx)) throw new GuardError('This plan was made for another wallet.');
   const { guarded, maker } = await loadAccept(ctx, chainId, plan.bidId, plan.tokenId);
-  if (maker !== plan.maker || guarded.contract !== plan.contract || guarded.amounts.sellerNetWei !== plan.sellerNetWei || guarded.amounts.offerWei !== plan.offerWei || royaltyLeg(guarded, chainId).recipient !== plan.royaltyRecipient) {
+  if (maker !== plan.maker || guarded.contract !== plan.contract || guarded.amounts.sellerNetWei !== plan.sellerNetWei || guarded.amounts.offerWei !== plan.offerWei || royaltyLeg(guarded.bidOrder.consideration, chainId).recipient !== plan.royaltyRecipient) {
     throw new GuardError('The offer changed since the preview. Run the preview again.');
   }
   assertCollectionAllowed(ctx.config, guarded.contract);

@@ -36,7 +36,7 @@ It finds the oswiki-sign entry of Claude Code (user scope), Cursor and Claude De
 2. You read the preview and tell the AI to go ahead.
 3. The AI calls `execute` with the `confirmId` from that preview. oswiki-sign re-checks the counter, ownership and a simulation, then signs and sends exactly what was previewed. A `confirmId` works once and expires after 10 minutes.
 
-Tools: `wallet_status`, `my_listings`, `my_offers`, `preview_listing`, `preview_buy`, `preview_cancel`, `preview_offer`, `preview_accept_offer`, `preview_transfer`, `preview_unwrap`, `execute`, `update_limits`.
+Tools: `wallet_status`, `my_listings`, `my_offers`, `preview_listing`, `preview_buy`, `preview_cancel`, `preview_offer`, `preview_accept_offer`, `preview_sell_into_offers`, `preview_transfer`, `preview_unwrap`, `execute`, `update_limits`.
 
 `wallet_status` lists every setting with its exact env name, current value and source (setup/env or chat), and how to change it.
 
@@ -50,8 +50,20 @@ The preview tools do their own lookups, so "buy the cheapest Arbinaut" is one `p
 | `preview_listing` | items with `collection` instead of `contract`, or `{ collection, count \| all: true }` to list ERC-721 tokens this wallet holds (index rows are confirmed with `ownerOf`; tokens you already list are skipped). Price: `price`, or `floorPct` (e.g. `110` = 10% above the live floor). The card shows the math, e.g. `floor 0.048 APE x 110% = 0.0528 APE`; with no floor it refuses. The floor guard and the below-floor budget apply to the computed price. |
 | `preview_offer` | `collection` instead of `contract`. |
 | `preview_accept_offer` | `{ chainId, collection \| contract, tokenId, best: true }`: the best OSWiki offer for the token (item or collection offer, whichever pays more, never your own). |
+| `preview_sell_into_offers` | `{ chainId, collection \| contract, tokenIds }`, or `count` / `all: true` instead of `tokenIds` to take ERC-721 tokens this wallet holds (index rows are confirmed with `ownerOf`; at most 20, with `all` the first 20 when you hold more, and the card says so). With confirmation off only explicit `tokenIds` are taken, so no token is sold that nobody named. |
 | `preview_cancel` | `{ chainId, all: true }` or `{ chainId, collection }`, with `listings` / `offers` (both default `true`): your open OSWiki orders. |
 | `preview_transfer` | items with `collection` + `tokenId`, or `collections: [{ collection, count \| all: true }]` to send held ERC-721 tokens. The recipient rules do not change. |
+
+### Selling several NFTs into offers
+
+`preview_sell_into_offers` sells up to 20 ERC-721 NFTs of one collection in one transaction, each into the offer that pays you the most: an OSWiki or an OpenSea offer, on the token itself, on the whole collection or on a trait. The OSWiki API proposes the offers; oswiki-sign rebuilds every offer and its seller order locally and checks them one by one (the offer must hash to its id under the bidder's live counter, take exactly your token, pay your wallet the amount shown and, for an OpenSea offer, carry OpenSea's authorization for your wallet), builds the transaction itself and simulates it.
+
+- It is one all-or-nothing transaction: either every NFT on the card sells or none does.
+- The card shows, per NFT, the marketplace, the kind of offer, who offers, the offer and what you receive, then the totals once: OSWiki fee, royalty, OpenSea fees and royalties, and what you receive in all.
+- Tokens without a usable offer are named on the card with the reason and left out. Your own offers are never accepted.
+- The floor guard applies to the payout of each NFT, and the daily limits count per NFT: one trade each, its offer toward the value sold, and its own gap to the floor toward the below-floor budget.
+- The offers are confirmed again on `execute`: if a token, an offer or a payout changed since the preview, nothing is sent.
+- ERC-721 only. For an ERC-1155 token, or to accept one specific OSWiki offer, use `preview_accept_offer`.
 
 While oswiki-sign waits for your approval in its dialog or on the browser page, it sends MCP progress notifications every 10 seconds when the client asked for them, so clients that reset their timeout on progress keep waiting.
 
@@ -288,7 +300,7 @@ OSWIKI_ALLOWED_COLLECTIONS=0x34d85c9cdeb23fa97cb08333b511ac86e1c4e258,0x790b2cf2
   - only Seaport 1.6 and the OpenSea conduit; fee exactly 1% to the known OSWiki fee recipient of the chain; royalty at most 25%, and at most 10% when it is unverified;
   - Gondi listings are bought only as plain Seaport 1.6 orders (zone 0, no conduit) for exactly the NFT asked for, with the 0.5% Gondi fee to Gondi's known fee recipient and every payment in one currency (ETH, or WETH through an exact approval to Seaport);
   - approvals only to the OpenSea conduit (your NFTs) and to Seaport for WETH/WAPE, for the exact amount, never unlimited;
-  - transactions only to Seaport, WETH/WAPE, or `setApprovalForAll` on the collection being traded; Seaport buys deliver only to this wallet and never through a fulfiller conduit, and accepted offers pay only this wallet; transfers and plain value sends only to the one recipient you approved in the dialog;
+  - transactions only to Seaport, WETH/WAPE, or `setApprovalForAll` on the collection being traded; Seaport buys deliver only to this wallet and never through a fulfiller conduit, and accepted offers pay only this wallet; a sale into several offers is one Seaport call built locally, with one seller order of this wallet per offer that gives exactly one NFT and is paid only in WETH/WAPE to this wallet, only NFTs of the collection being sold and the proceeds only to this wallet; transfers and plain value sends only to the one recipient you approved in the dialog;
   - every send to another wallet needs your approval in oswiki-sign's own dialog, in every confirmation mode;
   - the Seaport counter is always read from the chain (never assumed), purchases are re-encoded locally and must match the listing's own hash and exact price, and every transaction is simulated first;
   - prices are explicit numbers: no listing at 0, no guessed floor;

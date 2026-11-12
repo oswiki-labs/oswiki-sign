@@ -2,6 +2,7 @@ import { API_BASE, ZERO_ADDRESS } from './constants.js';
 import type { SeaportRequirements } from './seaport/listing.js';
 import type { AcceptOfferData, OfferRequirements } from './seaport/offer.js';
 import type { SeaportOrderParameters } from './seaport/order.js';
+import type { SellBatchData } from './seaport/sell-batch.js';
 
 export class ApiError extends Error {
   constructor(message: string, readonly code: string | null, readonly status: number | null) {
@@ -295,6 +296,11 @@ export class ApiClient {
     return await this.request('POST', `/v1/bids/${encodeURIComponent(bidId)}/accept-data`, undefined, { chainId, fulfiller, tokenId }) as AcceptOfferData;
   }
 
+  /** `pins` re-confirm exactly these offers (token id -> bid id) instead of picking the best ones again. */
+  async sellBatchData(input: { chainId: number; fulfiller: string; contract: string; tokenIds: string[]; pins?: Array<{ tokenId: string; bidId: string }> }): Promise<SellBatchData> {
+    return (asRecord(await this.request('POST', '/v1/bids/sell-batch-data', undefined, input)) ?? {}) as SellBatchData;
+  }
+
   async askComponents(chainId: number, askId: string): Promise<OrderComponentsResponse> {
     return this.components(await this.request('GET', `/v1/orders/asks/${encodeURIComponent(askId)}/components`, { chainId }));
   }
@@ -510,6 +516,7 @@ export class ApiClient {
     const rows = await this.request('GET', '/v1/sales', query);
     return (Array.isArray(rows) ? rows : []).flatMap((row) => {
       const r = asRecord(row) ?? {};
+      if (r.mirror === true || asRecord(r.swap)?.cash === 'paid') return [];
       const price = asRecord(r.price);
       const amount = finiteOrNull(price?.amount);
       if (amount === null || amount <= 0) return [];

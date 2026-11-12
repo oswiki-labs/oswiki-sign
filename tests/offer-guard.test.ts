@@ -1,9 +1,11 @@
-import type { PublicClient } from 'viem';
+import type { Hex, PublicClient } from 'viem';
 import { describe, expect, it } from 'vitest';
 
+import { encodeMatchAdvancedOrders } from '../src/abi.js';
 import { OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, WRAPPED_NATIVE, ZERO_ADDRESS, ZERO_BYTES32 } from '../src/constants.js';
 import {
   assertOfferRequirements,
+  assertOswikiPair,
   assertOswikiSeaportOffer,
   OfferGuardError,
   OfferRequirementsError,
@@ -12,6 +14,8 @@ import {
   type OfferAcceptExpectation,
   type OfferItemRequest,
   type OfferRequirements,
+  type OswikiPairData,
+  type OswikiPairExpectation,
 } from '../src/seaport/offer.js';
 import vectors from './fixtures/seaport-vectors.json' with { type: 'json' };
 import { COLLECTION, MAINNET_FEE_RECIPIENT, ROYALTY_RECIPIENT, TEST_ADDRESS } from './helpers.js';
@@ -526,6 +530,139 @@ describe('offer requirements guard (making an offer)', () => {
 
   it('refuses to read offer funding on an unsupported chain', async () => {
     await expect(readOfferFunding({} as PublicClient, 5, TEST_ADDRESS)).rejects.toThrow('Offers are not supported on this chain');
+  });
+});
+
+type PairVector = 'acceptItemMatch' | 'acceptItemMatch1155' | 'acceptCollection';
+
+interface PairBase {
+  data: Json;
+  expected: OswikiPairExpectation;
+}
+
+const PAIR_BID = 'advancedOrder.parameters';
+const PAIR_MIRROR = 'mirrorOrder.parameters';
+
+function pairBase(name: PairVector = 'acceptItemMatch'): PairBase {
+  const vector = structuredClone(offers[name]);
+  return {
+    data: {
+      bidId: `oswiki-${vector.bidOrderHash}`,
+      kind: name === 'acceptCollection' ? 'collection' : 'item',
+      advancedOrder: vector.orders[0],
+      mirrorOrder: vector.orders[1],
+      criteriaResolvers: vector.criteriaResolvers,
+      fulfillments: vector.fulfillments,
+      amounts: vector.amounts,
+    },
+    expected: { chainId: 1, maker: BIDDER, fulfiller: vector.fulfiller, contract: COLLECTION, tokenId: vector.tokenId, counter: 0n, nowSeconds: NOW },
+  };
+}
+
+function pairExp(patch: Partial<OswikiPairExpectation>): Mutation<OswikiPairExpectation> {
+  return (_data, expected) => {
+    Object.assign(expected, patch);
+  };
+}
+
+function pairRejection(base: PairBase, mutate: Mutation<OswikiPairExpectation>): string {
+  const replaced = mutate(base.data, base.expected);
+  try {
+    assertOswikiPair((replaced === undefined ? base.data : replaced) as OswikiPairData, base.expected);
+  } catch (err) {
+    expect(err).toBeInstanceOf(OfferGuardError);
+    expect((err as Error).message).toBe(guardMessage((err as OfferGuardError).reason));
+    return (err as OfferGuardError).reason;
+  }
+  throw new Error('the guard accepted the mutated pair');
+}
+
+const pairCases: Array<[name: string, reason: string, mutate: Mutation<OswikiPairExpectation>, vector?: PairVector]> = [
+  ['no pair data', 'missing pair data', () => null],
+  ['an unsupported chain', 'unsupported chain', pairExp({ chainId: 10 })],
+  ['a malformed fulfiller', 'invalid address', pairExp({ fulfiller: 'me' })],
+  ['a malformed maker', 'invalid address', pairExp({ maker: '0x1234' })],
+  ['a hex token id', 'invalid token id', pairExp({ tokenId: '0x1' })],
+  ['a moved bidder counter', 'order does not hash to this offer', pairExp({ counter: 1n })],
+  ['a missing live counter', 'missing live counter', pairExp({ counter: undefined as unknown as bigint })],
+  ['another bidId', 'order does not hash to this offer', at('bidId', `oswiki-0x${'ab'.repeat(32)}`)],
+  ['a bare hash as bidId', 'order does not hash to this offer', at('bidId', offers.acceptItemMatch.bidOrderHash)],
+  ['no bidId', 'order does not hash to this offer', at('bidId', undefined)],
+  ['a changed salt', 'order does not hash to this offer', at(`${PAIR_BID}.salt`, '1')],
+  ['the seller\'s own bid', 'own offer', pairExp({ fulfiller: BIDDER })],
+  ['another maker', 'offerer is not the bid maker', pairExp({ maker: OTHER })],
+  ['an unknown kind', 'unknown offer kind', at('kind', 'criteria')],
+  ['an item offer passed as a collection offer', 'collection offer must use criteria 0', at('kind', 'collection')],
+  ['a collection offer passed as an item offer', 'item offer must name an ERC-721 or ERC-1155', at('kind', 'item'), 'acceptCollection'],
+  ['a bid with a zone', 'zone must be 0', at(`${PAIR_BID}.zone`, OTHER)],
+  ['a bid with a conduit key', 'offer conduitKey must be 0', at(`${PAIR_BID}.conduitKey`, OPENSEA_CONDUIT_KEY)],
+  ['a half fill of the bid', 'orders must fill whole', at('advancedOrder.denominator', 2)],
+  ['extraData on the bid', 'zone-0 orders carry no extraData', at('advancedOrder.extraData', '0x00')],
+  ['an unsigned bid', 'missing bid signature', at('advancedOrder.signature', '0x')],
+  ['a resolver on an item offer', 'item offers take no criteria resolver', at('criteriaResolvers', [{ orderIndex: 0, side: 1, index: 0, identifier: '1', criteriaProof: [] }])],
+  ['missing resolvers on an item offer', 'item offers take no criteria resolver', at('criteriaResolvers', undefined)],
+  ['a collection resolver with a proof', 'unexpected criteria resolver', at('criteriaResolvers.0.criteriaProof', [ZERO_BYTES32]), 'acceptCollection'],
+  ['a collection resolver for another token', 'unexpected criteria resolver', at('criteriaResolvers.0.identifier', '43'), 'acceptCollection'],
+  ['a null collection resolver', 'unexpected criteria resolver', at('criteriaResolvers', [null]), 'acceptCollection'],
+  ['a collection offer without its resolver', 'exactly one criteria resolver required', at('criteriaResolvers', []), 'acceptCollection'],
+  ['an ERC-1155 mirror for an ERC-721 item offer', 'mirror must offer exactly this NFT', at(`${PAIR_MIRROR}.offer.0.itemType`, 3)],
+  ['an ERC-721 mirror for an ERC-1155 item offer', 'mirror must offer exactly this NFT', at(`${PAIR_MIRROR}.offer.0.itemType`, 2), 'acceptItemMatch1155'],
+  ['an ERC-1155 mirror for a collection offer', 'mirror must offer exactly this NFT', at(`${PAIR_MIRROR}.offer.0.itemType`, 3), 'acceptCollection'],
+  ['a mirror for two units', 'mirror must offer exactly this NFT', all(at(`${PAIR_MIRROR}.offer.0.startAmount`, '2'), at(`${PAIR_MIRROR}.offer.0.endAmount`, '2')), 'acceptItemMatch1155'],
+  ['a mirror that offers another token', 'mirror must offer exactly this NFT', at(`${PAIR_MIRROR}.offer.0.identifierOrCriteria`, '2')],
+  ['a mirror that pays less than the net', 'mirror must ask exactly the seller net', all(at(`${PAIR_MIRROR}.consideration.0.startAmount`, '939999999999999999'), at(`${PAIR_MIRROR}.consideration.0.endAmount`, '939999999999999999'))],
+  ['a mirror that pays someone else', 'mirror must ask exactly the seller net', at(`${PAIR_MIRROR}.consideration.0.recipient`, BIDDER)],
+  ['a mirror from another wallet', 'mirror offerer is not you', at(`${PAIR_MIRROR}.offerer`, OTHER)],
+  ['a mirror through another conduit', 'mirror conduitKey must be the OpenSea key', at(`${PAIR_MIRROR}.conduitKey`, ZERO_BYTES32)],
+  ['a signed mirror', 'mirror must be unsigned', at('mirrorOrder.signature', '0x1234')],
+  ['an expired mirror', 'mirror is outside its time window', pairExp({ nowSeconds: 1767227400 })],
+  ['a mirror that has not started', 'mirror is outside its time window', pairExp({ nowSeconds: 1767225000 })],
+  ['a fee leg routed from the mirror', 'unexpected fulfillments', at('fulfillments.2.offerComponents.0.orderIndex', 1)],
+  ['an extra fulfillment', 'unexpected fulfillments', edit('fulfillments', list => list.push(structuredClone(list[1]!)))],
+  ['a missing fulfillment', 'unexpected fulfillments', edit('fulfillments', list => list.pop())],
+  ['a quoted net that does not add up', 'seller net does not add up', at('amounts.sellerNetWei', '950000000000000000')],
+  ['missing amounts', 'missing amounts', at('amounts', undefined)],
+  ['a missing bid', 'Invalid order parameters', at('advancedOrder', undefined)],
+  ['a missing mirror', 'Invalid order parameters', at('mirrorOrder', null)],
+];
+
+describe('pair guard: one OSWiki offer as a pair of a larger match', () => {
+  it.each(['acceptItemMatch', 'acceptItemMatch1155', 'acceptCollection'] as PairVector[])('passes the %s vector and re-encodes its pinned calldata', (name) => {
+    const { data, expected } = pairBase(name);
+    const pair = assertOswikiPair(data as OswikiPairData, expected);
+
+    expect(pair.orderHash).toBe(offers[name].bidOrderHash);
+    expect(pair.bidId).toBe(`oswiki-${offers[name].bidOrderHash}`);
+    expect(pair.kind).toBe(name === 'acceptCollection' ? 'collection' : 'item');
+    expect(pair.maker).toBe(BIDDER);
+    expect(pair.resolvers).toHaveLength(name === 'acceptCollection' ? 1 : 0);
+    expect(pair.mirror.parameters.offer[0]!.itemType).toBe(name === 'acceptItemMatch1155' ? 3 : 2);
+    expect(pair.amounts.sellerNetWei).toBe(940000000000000000n);
+    expect(pair.expiresAt).toBe(1767227400);
+    expect(encodeMatchAdvancedOrders([pair.order, pair.mirror], pair.resolvers, pair.fulfillments, offers[name].fulfiller as Hex)).toBe(offers[name].sentCalldata);
+  });
+
+  it('builds the same orders, resolver and fulfillments as the collection accept', () => {
+    const { data, expected } = pairBase('acceptCollection');
+    const pair = assertOswikiPair(data as OswikiPairData, expected);
+    const single = collectionBase();
+    const guarded = assertOswikiSeaportOffer(single.data as AcceptOfferData, single.expected);
+    expect(guarded.kind === 'collection' && [guarded.orders, guarded.criteriaResolvers, guarded.fulfillments]).toEqual([[pair.order, pair.mirror], pair.resolvers, pair.fulfillments]);
+  });
+
+  it('lowercases the bid signature and the bidId it returns', () => {
+    const { data, expected } = pairBase();
+    const signature = (get(data, 'advancedOrder.signature') as string);
+    const upper = `0x${signature.slice(2).toUpperCase()}`;
+    at('advancedOrder.signature', upper)(data, expected);
+    at('bidId', `oswiki-0x${offers.acceptItemMatch.bidOrderHash.slice(2).toUpperCase()}`)(data, expected);
+    const pair = assertOswikiPair(data as OswikiPairData, expected);
+    expect(pair.order.signature).toBe(upper.toLowerCase());
+    expect(pair.bidId).toBe(`oswiki-${offers.acceptItemMatch.bidOrderHash}`);
+  });
+
+  it.each(pairCases)('refuses %s', (_name, reason, mutate, vector) => {
+    expect(pairRejection(pairBase(vector), mutate)).toBe(reason);
   });
 });
 

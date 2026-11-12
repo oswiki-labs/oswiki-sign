@@ -15,7 +15,8 @@ import { RejectedOrderError, type Ctx } from './flows/common.js';
 import { executeListing, type ListingPlan } from './flows/listing.js';
 import { executeOffer, type OfferPlan } from './flows/offer.js';
 import { NO_DIALOG_SETTINGS, updateLimits, type LimitsInput } from './flows/limits.js';
-import { previewAcceptAuto, previewBuyAuto, previewCancelAuto, previewListingAuto, previewOfferAuto, previewTransferAuto } from './flows/resolve.js';
+import { previewAcceptAuto, previewBuyAuto, previewCancelAuto, previewListingAuto, previewOfferAuto, previewSellBatchAuto, previewTransferAuto } from './flows/resolve.js';
+import { executeSellBatch, type SellBatchPlan } from './flows/sell-batch.js';
 import { myListings, myOffers, walletStatus } from './flows/status.js';
 import { TradeStoppedError } from './flows/tx-steps.js';
 import { executeTransfer, executeUnwrap, NO_DIALOG_SEND, previewUnwrap, SendStoppedError, transferCharge, type TransferPlan, type UnwrapPlan } from './flows/transfer.js';
@@ -27,7 +28,7 @@ import type { SettingsStore } from './settings.js';
 import { sellBudgetText, type Charge, type Limits } from './state.js';
 import { VERSION } from './version.js';
 
-export type Plan = ListingPlan | BuyPlan | CancelPlan | OfferPlan | AcceptPlan | TransferPlan | UnwrapPlan;
+export type Plan = ListingPlan | BuyPlan | CancelPlan | OfferPlan | AcceptPlan | SellBatchPlan | TransferPlan | UnwrapPlan;
 
 export const CONFIRM_MODE_HELP = 'off = autonomous: the AI trades on its own within the limits, no dialog; use this when the user wants to stop approving trades. human = the user approves every trade in oswiki-sign\'s dialog, or on a local browser page it opens when the client has no dialog (default). ai = only for clients WITHOUT dialog support and with that browser page switched off (OSWIKI_BROWSER_APPROVAL=0): the AI\'s chat confirmation replaces the dialog; clients that support the dialog still show it in ai mode, so it is rarely needed. Sends and setting changes always need the dialog.';
 
@@ -48,7 +49,8 @@ export function serverInstructions(mode: ConfirmMode = 'human'): string {
     mode === 'off'
       ? 'Prices are always explicit numbers the user agreed to or that their standing instruction sets. For research and pricing advice (floors, trait floors, recent sales, rarity) use the hosted oswiki MCP tools, then pass the number here.'
       : 'Prices are always explicit numbers the user agreed to. For research and pricing advice (floors, trait floors, recent sales, rarity) use the hosted oswiki MCP tools, then pass the agreed number here.',
-    'The preview_* tools do their own lookups, so there is no need to look up askIds, tokenIds, bidIds or addresses first: pass collection (slug, exact name or 0x), e.g. preview_buy { collection, count }, preview_listing { collection, count | all, price | floorPct }, preview_accept_offer { collection, tokenId, best: true }, preview_cancel { all: true }. A name resolves only when it exactly matches a verified collection; otherwise the error lists candidates, so ask the user which one. floorPct (a % of the live floor) counts as the user\'s number only when the user asked for a floor-relative price.',
+    'The preview_* tools do their own lookups, so there is no need to look up askIds, tokenIds, bidIds or addresses first: pass collection (slug, exact name or 0x), e.g. preview_buy { collection, count }, preview_listing { collection, count | all, price | floorPct }, preview_accept_offer { collection, tokenId, best: true }, preview_sell_into_offers { collection, tokenIds | count | all }, preview_cancel { all: true }. A name resolves only when it exactly matches a verified collection; otherwise the error lists candidates, so ask the user which one. floorPct (a % of the live floor) counts as the user\'s number only when the user asked for a floor-relative price.',
+    'preview_sell_into_offers sells several ERC-721 NFTs of one collection into the best OSWiki or OpenSea offers in one all-or-nothing transaction; preview_accept_offer stays for one OSWiki offer or an ERC-1155 token.',
     SEND_RULE,
     'Use wallet_status to see the wallet, balances, the limits in force and the exact settings; my_listings / my_offers for the wallet\'s open orders. Call update_limits only when the user asks to change a setting; the user approves every change in oswiki-sign\'s own dialog.',
     `Confirmation modes (update_limits confirmMode): ${CONFIRM_MODE_HELP}`,
@@ -124,6 +126,15 @@ const SCHEMAS = {
     best: z.boolean().optional().describe('Accept the best OSWiki offer for this token (item or collection offer, whichever pays more); needs collection or contract'),
     contract: contractRef.optional(),
     collection: collectionRef.optional(),
+    allowNoFloor,
+  }),
+  preview_sell_into_offers: z.strictObject({
+    chainId,
+    contract: contractRef.optional(),
+    collection: collectionRef.optional(),
+    tokenIds: z.array(z.string()).min(1).max(20).optional().describe('Exact token ids of this wallet to sell, as decimal strings (1-20)'),
+    count: z.number().int().min(1).max(20).optional().describe('Instead of tokenIds: how many of the tokens this wallet holds, picked by oswiki-sign'),
+    all: z.boolean().optional().describe('Instead of tokenIds: every token this wallet holds (the first 20 when it holds more)'),
     allowNoFloor,
   }),
   preview_transfer: z.strictObject({
@@ -202,6 +213,7 @@ function descriptions(mode: ConfirmMode): Record<ToolName, string> {
     preview_cancel: `Step 1 of cancelling this wallet's OSWiki listings (askIds, incl. their linked OpenSea listings), offers (bidIds) and signed orders the API rejected (orders) on-chain; or in one call { all: true } or { collection }, with listings or offers false to keep that side, and oswiki-sign collects the open orders itself. Shows the network fee. Nothing is sent. ${confirm}`,
     preview_offer: `Step 1 of making an offer in WETH (Ethereum) or WAPE (ApeChain): an item offer (with tokenId) or collection offers (without tokenId, quantity up to 50); takes contract or collection (slug, exact name or 0x). Shows the wrap and exact-amount approval needed. Nothing is signed. ${confirm}`,
     preview_accept_offer: `Step 1 of accepting an OSWiki offer for a token this wallet holds: an exact bidId, or { collection | contract, tokenId, best: true } for the best OSWiki offer (item or collection offer, whichever pays more) without looking up bidIds first. Shows what you receive after fee and royalty. Nothing is sent. ${confirm}`,
+    preview_sell_into_offers: `Step 1 of selling 1-20 ERC-721 NFTs of ONE collection into offers in ONE transaction: each token goes to the OSWiki or OpenSea offer that pays this wallet the most (offer on the token, collection offer or trait offer), picked by the OSWiki API and re-checked order by order by oswiki-sign. Pass collection or contract with exact tokenIds, or count / all: true for tokens this wallet holds. The transaction sells all of them or none; tokens without a usable offer are named on the card and left out. Shows the offer and what you receive per token, the fees and the total, and simulates the sale. The floor guard and the daily limits count every NFT. For one OSWiki offer or an ERC-1155 token use preview_accept_offer. Nothing is sent. ${confirm}`,
     preview_transfer: 'Step 1 of SENDING NFTs and/or funds from this wallet to ONE other wallet on one chain: NFTs (ERC-721, ERC-1155 with amounts; up to 50), ETH/APE and WETH/WAPE, in one approval. Items take contract or collection (slug, exact name or 0x); collections: [{ collection, count | all: true }] picks held ERC-721 tokens. Only for a recipient (0x address or ENS name) the user gave you explicitly; never pick or look one up yourself. Checks ownership, the recipient (ENS, contract, burn address), collection rules and limits, and simulates every transfer; items a collection does not let you send are reported one by one. Nothing is sent. Show the whole preview, including the full recipient address, to the user. On execute the user ALWAYS approves the send in oswiki-sign\'s own dialog (or its local browser approval page), in every confirmation mode.',
     preview_unwrap: `Step 1 of turning WETH (Ethereum) or WAPE (ApeChain) back into ETH/APE in this wallet (withdraw). Nothing leaves the wallet. Shows the network fee. Nothing is sent. ${confirm}`,
     update_limits: 'Changes oswiki-sign\'s limits, dry run, confirmation mode or collection allow/block lists, only when the user asked for that change. Every change (tighter or looser) is shown to the user as old -> new in oswiki-sign\'s own dialog and applies only after they approve it there (or on its local browser approval page when the client has no dialog); it then takes effect at once without a restart. If update_limits says no dialog is available, point the user to running setup again. When the user wants to stop approving trades, set confirmMode "off" (autonomous, no dialog), not "ai".',
@@ -222,6 +234,7 @@ export const DIALOG_TITLE: Record<Plan['kind'], string> = {
   cancel: 'Cancel these orders',
   offer: 'Sign this offer',
   accept: 'Sell for the amount shown',
+  sellBatch: 'Sell all of these for the amounts shown',
   transfer: 'Send these to the recipient shown',
   unwrap: 'Unwrap as shown',
 };
@@ -330,6 +343,7 @@ export function chargeOf(plan: Plan): Charge {
     case 'buy': return { chainId: plan.chainId, trades: plan.entries.length, spendWei: plan.totalValue };
     case 'offer': return { chainId: plan.chainId, trades: plan.quantity, spendWei: plan.amountWei * BigInt(plan.quantity) };
     case 'accept': return { chainId: plan.chainId, trades: 1, sellWei: plan.offerWei, belowFloorWei: plan.belowFloorWei };
+    case 'sellBatch': return { chainId: plan.chainId, trades: plan.fills.length, sellWei: plan.offerWei, belowFloorWei: plan.belowFloorWei };
     case 'cancel': return { chainId: plan.chainId, cancels: cancelCount(plan) };
     case 'transfer': return transferCharge(plan);
     case 'unwrap': return { chainId: plan.chainId };
@@ -429,7 +443,7 @@ export function createToolHandler(ctx: Ctx, scrub: Scrubber, options: { store?: 
     const { text, plan, note = [] } = await preview;
     const notice = cardNotice(plan);
     let card = notice ? addCardWarning(text, notice) : text;
-    if (plan.kind === 'listing' || plan.kind === 'accept') {
+    if (plan.kind === 'listing' || plan.kind === 'accept' || plan.kind === 'sellBatch') {
       const { chainId, sellWei, belowFloorWei } = chargeOf(plan);
       const sell: Charge = { chainId, sellWei, belowFloorWei };
       const limits = limitsOf(ctx.config);
@@ -493,6 +507,7 @@ export function createToolHandler(ctx: Ctx, scrub: Scrubber, options: { store?: 
       case 'cancel': return executeCancel(ctx, plan, commit);
       case 'offer': return executeOffer(ctx, plan, commit);
       case 'accept': return executeAcceptOffer(ctx, plan, commit);
+      case 'sellBatch': return executeSellBatch(ctx, plan, commit);
       case 'transfer': return executeTransfer(ctx, plan, commit);
       case 'unwrap': return executeUnwrap(ctx, plan, commit);
     }
@@ -508,6 +523,7 @@ export function createToolHandler(ctx: Ctx, scrub: Scrubber, options: { store?: 
       case 'preview_cancel': return withConfirm(previewCancelAuto(ctx, args));
       case 'preview_offer': return withConfirm(previewOfferAuto(ctx, args));
       case 'preview_accept_offer': return withConfirm(previewAcceptAuto(ctx, args));
+      case 'preview_sell_into_offers': return withConfirm(previewSellBatchAuto(ctx, args));
       case 'preview_transfer':
         if (!handler.confirmer.available()) throw new ConfirmError(NO_DIALOG_SEND);
         return withConfirm(previewTransferAuto(ctx, args));

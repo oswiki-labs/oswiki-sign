@@ -37,7 +37,7 @@ export class OfferRequirementsError extends Error {
 }
 
 export class OfferGuardError extends Error {
-  constructor(reason: string) {
+  constructor(readonly reason: string) {
     super(`OSWiki offer rejected: ${reason}. Nothing was sent.`);
     this.name = 'OfferGuardError';
   }
@@ -323,8 +323,8 @@ function assertBidOrder(
   if (ctx.amounts.offerWei - fee - royalty !== ctx.amounts.sellerNetWei || ctx.amounts.sellerNetWei <= 0n) fail('seller net does not add up');
 }
 
-function readAmounts(data: AcceptOfferData, fail: (reason: string) => never): GuardedOfferAmounts {
-  const raw = data.amounts ?? fail('missing amounts');
+function readAmounts(amounts: AcceptOfferData['amounts'], fail: (reason: string) => never): GuardedOfferAmounts {
+  const raw = amounts ?? fail('missing amounts');
   return {
     offerWei: uintString(raw.offerWei, 'offerWei', fail),
     feeWei: uintString(raw.feeWei, 'feeWei', fail),
@@ -378,6 +378,192 @@ function addressOr(value: string, fail: (reason: string) => never): Address {
   }
 }
 
+interface OfferPairContext {
+  kind: OfferKind;
+  maker: string;
+  fulfiller: Address;
+  contract: Address;
+  tokenId: bigint;
+  currency: Address;
+  feeRecipient: string;
+  amounts: GuardedOfferAmounts;
+  nowSeconds?: number;
+}
+
+interface CheckedOfferPair {
+  bidOrder: SeaportOrderParametersStrict;
+  orders: [SeaportAdvancedOrder, SeaportAdvancedOrder];
+  criteriaResolvers: SeaportCriteriaResolver[];
+  fulfillments: SeaportFulfillment[];
+}
+
+/**
+ * A signed bid and the seller's unsigned mirror as one match pair. A collection offer resolves its
+ * criteria to the token and is ERC-721 only; an item offer's mirror gives the bid's own item type.
+ */
+function checkOfferPair(
+  raw: { bid: unknown; mirror: unknown; criteriaResolvers: unknown; fulfillments: unknown },
+  ctx: OfferPairContext,
+  fail: (reason: string) => never,
+): CheckedOfferPair {
+  type RawAdvanced = { parameters: unknown; numerator: unknown; denominator: unknown; signature: unknown; extraData: unknown };
+  const { fulfiller, contract, tokenId, currency, amounts } = ctx;
+  const [bidAdvanced, mirrorAdvanced] = [raw.bid, raw.mirror] as [RawAdvanced, RawAdvanced];
+  let bidOrder: SeaportOrderParametersStrict;
+  let mirrorOrder: SeaportOrderParametersStrict;
+  try {
+    bidOrder = parseOrderParameters(bidAdvanced?.parameters);
+    mirrorOrder = parseOrderParameters(mirrorAdvanced?.parameters);
+  } catch (err) {
+    return fail((err as Error).message);
+  }
+  assertBidOrder(bidOrder, { kind: ctx.kind, maker: ctx.maker, contract, tokenId, currency, feeRecipient: ctx.feeRecipient, amounts }, fail);
+  for (const order of [bidAdvanced, mirrorAdvanced]) {
+    if (smallInt(order.numerator) !== 1 || smallInt(order.denominator) !== 1) fail('orders must fill whole');
+    if (order.extraData !== '0x') fail('zone-0 orders carry no extraData');
+  }
+  if (typeof bidAdvanced.signature !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(bidAdvanced.signature)) fail('missing bid signature');
+
+  if (mirrorOrder.offerer !== fulfiller) fail('mirror offerer is not you');
+  if (mirrorOrder.zone !== ZERO_ADDRESS || mirrorOrder.zoneHash !== ZERO_BYTES32 || mirrorOrder.orderType !== 0) fail('mirror must be zone 0, FULL_OPEN');
+  if (mirrorOrder.conduitKey !== OPENSEA_CONDUIT_KEY) fail('mirror conduitKey must be the OpenSea key');
+  if (mirrorAdvanced.signature !== '0x') fail('mirror must be unsigned');
+  const nftType = ctx.kind === 'item' ? bidOrder.consideration[0]!.itemType : SEAPORT_ITEM_TYPE.ERC721;
+  const mirrorOffer = mirrorOrder.offer;
+  if (mirrorOffer.length !== 1
+    || mirrorOffer[0]!.itemType !== nftType
+    || mirrorOffer[0]!.token !== contract
+    || mirrorOffer[0]!.identifierOrCriteria !== tokenId
+    || mirrorOffer[0]!.startAmount !== 1n
+    || mirrorOffer[0]!.endAmount !== 1n) fail('mirror must offer exactly this NFT');
+  const mirrorConsideration = mirrorOrder.consideration;
+  if (mirrorConsideration.length !== 1
+    || mirrorConsideration[0]!.itemType !== SEAPORT_ITEM_TYPE.ERC20
+    || mirrorConsideration[0]!.token !== currency
+    || mirrorConsideration[0]!.identifierOrCriteria !== 0n
+    || mirrorConsideration[0]!.startAmount !== amounts.sellerNetWei
+    || mirrorConsideration[0]!.endAmount !== amounts.sellerNetWei
+    || mirrorConsideration[0]!.recipient !== fulfiller) fail('mirror must ask exactly the seller net');
+  if (mirrorOrder.totalOriginalConsiderationItems !== 1n) fail('mirror totalOriginalConsiderationItems mismatch');
+  const now = BigInt(ctx.nowSeconds ?? Math.floor(Date.now() / 1000));
+  if (mirrorOrder.endTime <= now || mirrorOrder.startTime > now + 300n) fail('mirror is outside its time window');
+
+  const resolvers = raw.criteriaResolvers;
+  if (ctx.kind === 'collection') {
+    if (!Array.isArray(resolvers) || resolvers.length !== 1) return fail('exactly one criteria resolver required');
+    const resolver = resolvers[0] as Record<string, unknown> | null | undefined;
+    const proof = resolver?.criteriaProof;
+    if (smallInt(resolver?.orderIndex) !== 0 || smallInt(resolver?.side) !== 1 || smallInt(resolver?.index) !== 0
+      || String(resolver?.identifier) !== tokenId.toString()
+      || !Array.isArray(proof) || proof.length !== 0) fail('unexpected criteria resolver');
+  } else if (!Array.isArray(resolvers) || resolvers.length !== 0) {
+    fail('item offers take no criteria resolver');
+  }
+
+  const layout: Array<[[number, number], [number, number]]> = [[[1, 0], [0, 0]], [[0, 0], [1, 0]]];
+  for (let j = 1; j < bidOrder.consideration.length; j++) layout.push([[0, 0], [0, j]]);
+  if (!sameFulfillments(raw.fulfillments, layout)) fail('unexpected fulfillments');
+
+  const component = (orderIndex: number, itemIndex: number) => ({ orderIndex: BigInt(orderIndex), itemIndex: BigInt(itemIndex) });
+  return {
+    bidOrder,
+    orders: [
+      { parameters: bidOrder, numerator: 1n, denominator: 1n, signature: bidAdvanced.signature as Hex, extraData: '0x' },
+      { parameters: mirrorOrder, numerator: 1n, denominator: 1n, signature: '0x', extraData: '0x' },
+    ],
+    criteriaResolvers: ctx.kind === 'collection' ? [{ orderIndex: 0n, side: 1, index: 0n, identifier: tokenId, criteriaProof: [] }] : [],
+    fulfillments: layout.map(([offer, consideration]) => ({ offerComponents: [component(...offer)], considerationComponents: [component(...consideration)] })),
+  };
+}
+
+/** One OSWiki offer as a pair of a matchAdvancedOrders call; resolvers and fulfillments are pair-local (0 = bid, 1 = seller mirror). */
+export interface OswikiPairData {
+  bidId?: unknown;
+  kind?: unknown;
+  advancedOrder?: unknown;
+  mirrorOrder?: unknown;
+  criteriaResolvers?: unknown;
+  fulfillments?: unknown;
+  amounts?: AcceptOfferData['amounts'];
+}
+
+export interface OswikiPairExpectation {
+  chainId: number;
+  maker: string;
+  fulfiller: string;
+  contract: string;
+  tokenId: string;
+  /** Bidder's live Seaport counter: the rebuilt struct hash must equal the bidId. */
+  counter: bigint;
+  nowSeconds?: number;
+}
+
+export interface GuardedOswikiPair {
+  bidId: string;
+  kind: OfferKind;
+  orderHash: Hex;
+  maker: Address;
+  order: SeaportAdvancedOrder;
+  mirror: SeaportAdvancedOrder;
+  resolvers: SeaportCriteriaResolver[];
+  fulfillments: SeaportFulfillment[];
+  amounts: GuardedOfferAmounts;
+  currency: Address;
+  contract: Address;
+  tokenId: bigint;
+  /** Earliest end of the bid and the mirror. */
+  expiresAt: number;
+}
+
+/**
+ * One OSWiki offer (item or collection) as a pair of a larger matchAdvancedOrders call: the checks of the
+ * collection accept, and the bidId must be the bid's struct hash under the bidder's live counter.
+ */
+export function assertOswikiPair(pair: OswikiPairData, expected: OswikiPairExpectation): GuardedOswikiPair {
+  const fail = (reason: string): never => {
+    throw new OfferGuardError(reason);
+  };
+  if (!pair || typeof pair !== 'object') fail('missing pair data');
+  const currency = WRAPPED_NATIVE[expected.chainId] ?? fail('unsupported chain');
+  const feeRecipient = getOswikiFeeRecipient(expected.chainId).toLowerCase();
+  const fulfiller = addressOr(expected.fulfiller, fail);
+  const contract = addressOr(expected.contract, fail);
+  const maker = addressOr(expected.maker, fail);
+  const tokenId = typeof expected.tokenId === 'string' && UINT_RE.test(expected.tokenId) ? BigInt(expected.tokenId) : fail('invalid token id');
+  if (typeof expected.counter !== 'bigint' || expected.counter < 0n) fail('missing live counter');
+  const kind: OfferKind = pair.kind === 'item' || pair.kind === 'collection' ? pair.kind : fail('unknown offer kind');
+  // Seaport skips the signature of an order whose offerer is the caller, so a bid "from the seller" proves nothing.
+  if (maker === fulfiller) fail('own offer');
+  const amounts = readAmounts(pair.amounts, fail);
+
+  const checked = checkOfferPair(
+    { bid: pair.advancedOrder, mirror: pair.mirrorOrder, criteriaResolvers: pair.criteriaResolvers, fulfillments: pair.fulfillments },
+    { kind, maker, fulfiller, contract, tokenId, currency, feeRecipient, amounts, nowSeconds: expected.nowSeconds },
+    fail,
+  );
+  const [order, mirror] = checked.orders;
+  const { totalOriginalConsiderationItems: _total, ...components } = checked.bidOrder;
+  const orderHash = hashOrderComponents({ ...components, counter: expected.counter }).toLowerCase() as Hex;
+  if (typeof pair.bidId !== 'string' || pair.bidId.toLowerCase() !== `oswiki-${orderHash}`) fail('order does not hash to this offer');
+
+  const endTime = order.parameters.endTime < mirror.parameters.endTime ? order.parameters.endTime : mirror.parameters.endTime;
+  return {
+    bidId: (pair.bidId as string).toLowerCase(),
+    kind,
+    orderHash,
+    maker,
+    order: { ...order, signature: order.signature.toLowerCase() as Hex },
+    mirror,
+    resolvers: checked.criteriaResolvers,
+    fulfillments: checked.fulfillments,
+    amounts,
+    currency,
+    contract,
+    tokenId,
+    expiresAt: Number(endTime),
+  };
+}
+
 /**
  * Accept-side check: the bid, the seller's mirror order, resolvers and fulfillments must be
  * exactly the contract layout, and the bid must hash to its id under the live counter.
@@ -400,7 +586,7 @@ export function assertOswikiSeaportOffer(data: AcceptOfferData, expected: OfferA
   if (!sameAddress(data.approval?.token, contract) || !sameAddress(data.approval?.operator, OPENSEA_CONDUIT_ADDRESS)) fail('unexpected approval target');
   const currencyAddress = typeof data.currency === 'string' ? data.currency : (data.currency as { address?: unknown } | null | undefined)?.address;
   if (currencyAddress !== undefined && !sameAddress(currencyAddress, currency)) fail('unexpected currency');
-  const amounts = readAmounts(data, fail);
+  const amounts = readAmounts(data.amounts, fail);
 
   let guarded: GuardedOfferAccept;
   if (data.kind === 'item') {
@@ -415,73 +601,25 @@ export function assertOswikiSeaportOffer(data: AcceptOfferData, expected: OfferA
   } else if (data.kind === 'collection') {
     if (data.method !== 'matchAdvancedOrders') fail('collection offers fill through matchAdvancedOrders');
     if (!Array.isArray(data.orders) || data.orders.length !== 2) fail('exactly two orders required');
-    type RawAdvanced = { parameters: unknown; numerator: unknown; denominator: unknown; signature: unknown; extraData: unknown };
-    const [bidAdvanced, mirrorAdvanced] = data.orders as [RawAdvanced, RawAdvanced];
-    let bidOrder: SeaportOrderParametersStrict;
-    let mirrorOrder: SeaportOrderParametersStrict;
-    try {
-      bidOrder = parseOrderParameters(bidAdvanced?.parameters);
-      mirrorOrder = parseOrderParameters(mirrorAdvanced?.parameters);
-    } catch (err) {
-      return fail((err as Error).message);
-    }
-    assertBidOrder(bidOrder, { kind: 'collection', maker: expected.maker, contract, tokenId, currency, feeRecipient, amounts }, fail);
-    for (const order of [bidAdvanced, mirrorAdvanced]) {
-      if (smallInt(order.numerator) !== 1 || smallInt(order.denominator) !== 1) fail('orders must fill whole');
-      if (order.extraData !== '0x') fail('zone-0 orders carry no extraData');
-    }
-    if (typeof bidAdvanced.signature !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(bidAdvanced.signature)) fail('missing bid signature');
-
-    if (mirrorOrder.offerer !== fulfiller) fail('mirror offerer is not you');
-    if (mirrorOrder.zone !== ZERO_ADDRESS || mirrorOrder.zoneHash !== ZERO_BYTES32 || mirrorOrder.orderType !== 0) fail('mirror must be zone 0, FULL_OPEN');
-    if (mirrorOrder.conduitKey !== OPENSEA_CONDUIT_KEY) fail('mirror conduitKey must be the OpenSea key');
-    if (mirrorAdvanced.signature !== '0x') fail('mirror must be unsigned');
-    const mirrorOffer = mirrorOrder.offer;
-    if (mirrorOffer.length !== 1
-      || mirrorOffer[0]!.itemType !== SEAPORT_ITEM_TYPE.ERC721
-      || mirrorOffer[0]!.token !== contract
-      || mirrorOffer[0]!.identifierOrCriteria !== tokenId
-      || mirrorOffer[0]!.startAmount !== 1n
-      || mirrorOffer[0]!.endAmount !== 1n) fail('mirror must offer exactly this NFT');
-    const mirrorConsideration = mirrorOrder.consideration;
-    if (mirrorConsideration.length !== 1
-      || mirrorConsideration[0]!.itemType !== SEAPORT_ITEM_TYPE.ERC20
-      || mirrorConsideration[0]!.token !== currency
-      || mirrorConsideration[0]!.identifierOrCriteria !== 0n
-      || mirrorConsideration[0]!.startAmount !== amounts.sellerNetWei
-      || mirrorConsideration[0]!.endAmount !== amounts.sellerNetWei
-      || mirrorConsideration[0]!.recipient !== fulfiller) fail('mirror must ask exactly the seller net');
-    if (mirrorOrder.totalOriginalConsiderationItems !== 1n) fail('mirror totalOriginalConsiderationItems mismatch');
-    const now = BigInt(expected.nowSeconds ?? Math.floor(Date.now() / 1000));
-    if (mirrorOrder.endTime <= now || mirrorOrder.startTime > now + 300n) fail('mirror is outside its time window');
-
-    const resolvers = data.criteriaResolvers;
-    if (!Array.isArray(resolvers) || resolvers.length !== 1) fail('exactly one criteria resolver required');
-    const resolver = (resolvers as Array<Record<string, unknown>>)[0]!;
-    if (smallInt(resolver.orderIndex) !== 0 || smallInt(resolver.side) !== 1 || smallInt(resolver.index) !== 0
-      || String(resolver.identifier) !== tokenId.toString()
-      || !Array.isArray(resolver.criteriaProof) || resolver.criteriaProof.length !== 0) fail('unexpected criteria resolver');
-
-    const layout: Array<[[number, number], [number, number]]> = [[[1, 0], [0, 0]], [[0, 0], [1, 0]]];
-    for (let j = 1; j < bidOrder.consideration.length; j++) layout.push([[0, 0], [0, j]]);
-    if (!sameFulfillments(data.fulfillments, layout)) fail('unexpected fulfillments');
+    const [bid, mirror] = data.orders as [unknown, unknown];
+    const pair = checkOfferPair(
+      { bid, mirror, criteriaResolvers: data.criteriaResolvers, fulfillments: data.fulfillments },
+      { kind: 'collection', maker: expected.maker, fulfiller, contract, tokenId, currency, feeRecipient, amounts, nowSeconds: expected.nowSeconds },
+      fail,
+    );
     if (!sameAddress(data.recipient, fulfiller)) fail('recipient must be you');
 
-    const component = (orderIndex: number, itemIndex: number) => ({ orderIndex: BigInt(orderIndex), itemIndex: BigInt(itemIndex) });
     guarded = {
       kind: 'collection',
       bidId: expected.bidId,
-      bidOrder,
+      bidOrder: pair.bidOrder,
       amounts,
       currency,
       contract,
       tokenId,
-      orders: [
-        { parameters: bidOrder, numerator: 1n, denominator: 1n, signature: bidAdvanced.signature as Hex, extraData: '0x' },
-        { parameters: mirrorOrder, numerator: 1n, denominator: 1n, signature: '0x', extraData: '0x' },
-      ],
-      criteriaResolvers: [{ orderIndex: 0n, side: 1, index: 0n, identifier: tokenId, criteriaProof: [] }],
-      fulfillments: layout.map(([offer, consideration]) => ({ offerComponents: [component(...offer)], considerationComponents: [component(...consideration)] })),
+      orders: pair.orders,
+      criteriaResolvers: pair.criteriaResolvers,
+      fulfillments: pair.fulfillments,
       recipient: fulfiller,
     };
   } else {

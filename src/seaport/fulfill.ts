@@ -207,12 +207,23 @@ export function cancelledOrderHashes(logs: Log[]): Set<string> {
     .map(log => log.args.orderHash.toLowerCase()));
 }
 
-/** The bid's own OrderFulfilled, matched on the bid hash and the NFT it received (consideration[0]). */
+export interface FilledOffer {
+  orderHash: string;
+  token: Address;
+  identifier: bigint;
+}
+
+/** Per offer: whether Seaport logged its own OrderFulfilled, matched on the offer hash and the NFT it received (consideration[0]). */
+export function offersFulfilled(logs: Log[], offers: FilledOffer[]): boolean[] {
+  const events = parseEventLogs({ abi: SEAPORT_EVENTS_ABI, eventName: 'OrderFulfilled', logs }).filter(log => log.address.toLowerCase() === SEAPORT_ADDRESS);
+  return offers.map((offer) => {
+    const hash = offer.orderHash.toLowerCase();
+    return events.some(log => log.args.orderHash.toLowerCase() === hash
+      && log.args.consideration[0]?.token.toLowerCase() === offer.token.toLowerCase()
+      && log.args.consideration[0]?.identifier === offer.identifier);
+  });
+}
+
 export function findOfferFulfilledEvent(logs: Log[], bidHash: string, nft: { token: Address; identifier: bigint }): boolean {
-  const hash = bidHash.toLowerCase();
-  return parseEventLogs({ abi: SEAPORT_EVENTS_ABI, eventName: 'OrderFulfilled', logs })
-    .some(log => log.address.toLowerCase() === SEAPORT_ADDRESS
-      && log.args.orderHash.toLowerCase() === hash
-      && log.args.consideration[0]?.token.toLowerCase() === nft.token.toLowerCase()
-      && log.args.consideration[0]?.identifier === nft.identifier);
+  return offersFulfilled(logs, [{ orderHash: bidHash, ...nft }])[0] === true;
 }

@@ -13,6 +13,7 @@ import { ADDRESS_RE, assertBuyingEnabled, assertCollectionAllowed, chainOf, floo
 import { previewListing, type ListingInput, type ListingPlan } from './listing.js';
 import { previewOffer, type OfferInput, type OfferPlan } from './offer.js';
 import { fetchFloor, fetchFloorGroup, fetchVerifiedFloor, isBuyableRow, type FloorReference } from './references.js';
+import { MAX_SELL_BATCH, previewSellBatch, type SellBatchPlan } from './sell-batch.js';
 import { MAX_TRANSFER_ITEMS, previewTransfer, type TransferInput, type TransferPlan } from './transfer.js';
 
 export interface ResolvedCollection {
@@ -144,10 +145,12 @@ function plural(count: number, word: string): string {
 export interface OwnedPick {
   tokenIds: string[];
   skipped: number;
+  /** `all` with `truncate`: the wallet holds more than `max`, these are the first `max`. */
+  more: boolean;
 }
 
 /** ERC-721 tokens of this wallet from the index, each confirmed with ownerOf so a stale index row is dropped. */
-export async function pickOwnedTokens(ctx: Ctx, chainId: SupportedChainId, collection: ResolvedCollection, options: { count?: number; all?: boolean; max: number; skip?: Set<string> }): Promise<OwnedPick> {
+export async function pickOwnedTokens(ctx: Ctx, chainId: SupportedChainId, collection: ResolvedCollection, options: { count?: number; all?: boolean; max: number; skip?: Set<string>; truncate?: boolean }): Promise<OwnedPick> {
   const name = collectionLabel(collection);
   const all = options.all === true;
   if ((options.count === undefined) === !all) throw new GuardError(`For ${name} pass either count or all: true. Nothing was signed or sent.`);
@@ -170,9 +173,10 @@ export async function pickOwnedTokens(ctx: Ctx, chainId: SupportedChainId, colle
       if (picked.length < need && typeof owners[j] === 'string' && owners[j]!.toLowerCase() === owner) picked.push(id);
     });
   }
-  if (all && picked.length > options.max) throw new GuardError(`This wallet holds more than ${options.max} ${name}${skip.size > 0 ? ' that qualify' : ''}; pass count (at most ${options.max}) instead of all. Nothing was signed or sent.`);
+  const more = all && picked.length > options.max;
+  if (more && options.truncate !== true) throw new GuardError(`This wallet holds more than ${options.max} ${name}${skip.size > 0 ? ' that qualify' : ''}; pass count (at most ${options.max}) instead of all. Nothing was signed or sent.`);
   if (picked.length === 0) throw new GuardError(`This wallet holds no ${name}${skip.size > 0 ? ' that is not already listed by it' : ''} on ${chainLabel(chainId)} (OSWiki index checked against the chain). Nothing was signed or sent.`);
-  return { tokenIds: picked, skipped: tokenIds.length - candidates.length };
+  return { tokenIds: more ? picked.slice(0, options.max) : picked, skipped: tokenIds.length - candidates.length, more };
 }
 
 export interface BuyInput {
@@ -481,6 +485,51 @@ export async function previewAcceptAuto(ctx: Ctx, input: AcceptAutoInput): Promi
   if (preview.plan.contract !== contract) throw new GuardError('The best offer is for another collection. Nothing was sent.');
   const kind = chosen.kind === 'collection' ? 'a collection offer' : 'an offer on this token';
   return decorate(preview, [...refs.lines(), `Picked by oswiki-sign: the best OSWiki offer for #${input.tokenId} (${kind}).`], refs.warnings(), [`Best offer picked: ${chosen.id}.`]);
+}
+
+export interface SellBatchAutoInput {
+  chainId: number;
+  contract?: string;
+  collection?: string;
+  tokenIds?: string[];
+  count?: number;
+  all?: boolean;
+  allowNoFloor?: boolean;
+}
+
+export async function previewSellBatchAuto(ctx: Ctx, input: SellBatchAutoInput): Promise<CardPreview<SellBatchPlan>> {
+  const chainId = chainOf(input.chainId);
+  const explicit = Array.isArray(input.tokenIds) && input.tokenIds.length > 0;
+  const picking = input.count !== undefined || input.all !== undefined;
+  if (explicit === picking) throw new GuardError('Pass either tokenIds, or count or all: true for tokens this wallet holds. Nothing was sent.');
+  if (picking && ctx.config.confirmMode === 'off') {
+    throw new GuardError('With confirmation off, count / all cannot be used to sell into offers: the OSWiki index picks which tokens are sold, and a rare one could go to a collection offer unseen. Pass explicit tokenIds, or let the user review it with human confirmation. Nothing was sent.');
+  }
+  const refs = new CollectionRefs(ctx, chainId);
+  const contract = (await refs.contract(input, 'The sale')).toLowerCase();
+  if (!ADDRESS_RE.test(contract)) throw new GuardError('contract must be a 0x address.');
+  assertCollectionAllowed(ctx.config, contract);
+
+  const lines: string[] = [];
+  const notes: string[] = [];
+  let tokenIds = input.tokenIds ?? [];
+  if (picking) {
+    const collection = refs.used.get(contract) ?? { address: contract as Address, name: '', slug: '', verified: null };
+    const name = collectionLabel(collection);
+    const pick = await pickOwnedTokens(ctx, chainId, collection, { count: input.count, all: input.all, max: MAX_SELL_BATCH, truncate: true });
+    tokenIds = pick.tokenIds;
+    lines.push(`Picked by oswiki-sign: ${input.all && !pick.more ? 'all ' : ''}${plural(tokenIds.length, 'token')} of your ${name}: ${tokenIds.map(id => `#${id}`).join(', ')}.`);
+    if (pick.more) {
+      lines.push(`This wallet holds more than ${MAX_SELL_BATCH} ${name}: these are the first ${MAX_SELL_BATCH}. Run it again for the rest.`);
+      notes.push(`Only the first ${MAX_SELL_BATCH} held tokens are in this sale: tell the user before executing.`);
+    }
+    if (!input.all && tokenIds.length < input.count!) {
+      lines.push(`Only ${plural(tokenIds.length, 'token')} held, you asked for ${input.count}.`);
+      notes.push('Fewer tokens than requested: tell the user before executing.');
+    }
+  }
+  const preview = await previewSellBatch(ctx, { chainId, contract, tokenIds, allowNoFloor: input.allowNoFloor });
+  return decorate(preview, [...refs.lines(), ...lines], refs.warnings(), notes);
 }
 
 export interface CancelAutoInput {
