@@ -1,7 +1,7 @@
 import { parseEventLogs, type Address, type Hex, type Log } from 'viem';
 
 import { CONDUIT_RESTRICTION_ERRORS, SEAPORT_ERROR_SELECTORS, SEAPORT_EVENTS_ABI, type SeaportAdvancedOrder } from '../abi.js';
-import { SEAPORT_ADDRESS, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
+import { SEAPORT_ADDRESS, SIGNED_ZONE_ADDRESS, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
 import { parseOrderParameters } from './order.js';
 
 export class OswikiOrderGuardError extends Error {
@@ -21,6 +21,8 @@ export interface BuyData {
 export interface OswikiOrderExpectation {
   tokenId?: string | null;
   contract?: string | null;
+  /** The wallet that sends the fill: a signed zone permission must be made out to it. */
+  fulfiller?: string | null;
 }
 
 export interface GuardedSeaportOrder {
@@ -81,12 +83,15 @@ export function assertOswikiSeaportOrder(data: BuyData, expected: OswikiOrderExp
   const advanced = readAdvancedOrder(data.orderData, fail);
   const params = advanced.parameters;
 
-  if (params.zone !== ZERO_ADDRESS || params.zoneHash !== ZERO_BYTES32) fail('zone must be 0');
-  if (params.orderType !== 0 && params.orderType !== 1) fail('orderType must be FULL_OPEN or PARTIAL_OPEN');
+  const signedZone = params.zone === SIGNED_ZONE_ADDRESS;
+  if ((!signedZone && params.zone !== ZERO_ADDRESS) || params.zoneHash !== ZERO_BYTES32) fail('zone must be 0 or the signed zone');
+  if (!signedZone && params.orderType !== 0 && params.orderType !== 1) fail('orderType must be FULL_OPEN or PARTIAL_OPEN');
+  if (signedZone && params.orderType !== 2 && params.orderType !== 3) fail('orderType must be FULL_RESTRICTED or PARTIAL_RESTRICTED');
   if (params.offer.length !== 1) fail('exactly one offer item required');
 
   const item = params.offer[0]!;
   if (item.itemType !== 2 && item.itemType !== 3) fail('offer item must be an ERC-721 or ERC-1155');
+  if (params.orderType % 2 !== (item.itemType === 3 ? 1 : 0)) fail('orderType does not match the token standard');
   if (item.token === ZERO_ADDRESS) fail('offer token missing');
   if (item.startAmount <= 0n || item.startAmount !== item.endAmount) fail('offer amount must be fixed');
   if (item.itemType === 2 && item.startAmount !== 1n) fail('ERC-721 offer must be one unit');
@@ -104,7 +109,7 @@ export function assertOswikiSeaportOrder(data: BuyData, expected: OswikiOrderExp
 
   const { numerator, denominator } = advanced;
   if (numerator !== denominator) {
-    if (params.orderType !== 1) fail('only PARTIAL_OPEN orders take a fraction');
+    if (params.orderType !== 1 && params.orderType !== 3) fail('only PARTIAL orders take a fraction');
     if (denominator !== item.startAmount) fail('fraction must be over the listed quantity');
   }
   for (const amount of [item.startAmount, ...params.consideration.map(c => c.startAmount)]) {
@@ -115,9 +120,20 @@ export function assertOswikiSeaportOrder(data: BuyData, expected: OswikiOrderExp
   const value = (total * numerator) / denominator;
   const sentValue = data.value === undefined || data.value === null ? '' : String(data.value);
   if (!/^\d+$/.test(sentValue) || BigInt(sentValue) !== value) fail('value is not the exact order total');
-  if (advanced.extraData !== '0x') fail('zone-0 orders carry no extraData');
+  if (signedZone) assertZonePermission(advanced.extraData, item.itemType === 3, expected.fulfiller, fail);
+  else if (advanced.extraData !== '0x') fail('zone-0 orders carry no extraData');
 
   return { order: advanced, value };
+}
+
+const ZONE_PERMISSION_RE = /^0x00([0-9a-f]{40})[0-9a-f]{16}[0-9a-f]{128}(0[89])0{64}[0-9a-f]{40}$/;
+
+/** SIP-7 extraData: version 0, fulfiller, expiry, compact signature, then the ERC-721C / 1155C context naming identifier 0 and a transfer validator. */
+function assertZonePermission(extraData: string, isErc1155: boolean, fulfiller: string | null | undefined, fail: (reason: string) => never): void {
+  const match = ZONE_PERMISSION_RE.exec(extraData.toLowerCase());
+  if (!match) return fail('signed zone permission has the wrong shape');
+  if (match[2] !== (isErc1155 ? '09' : '08')) fail('signed zone permission names the wrong token standard');
+  if (!fulfiller || `0x${match[1]}` !== fulfiller.toLowerCase()) fail('signed zone permission is not for this wallet');
 }
 
 /** askIds are the Seaport struct hash, bare (OpenSea) or prefixed 'oswiki-' / 'gondi-'. */

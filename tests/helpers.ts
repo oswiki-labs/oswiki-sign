@@ -10,6 +10,7 @@ import {
   encodeFunctionResult,
   keccak256,
   parseTransaction,
+  toFunctionSelector,
   type Address,
   type Hex,
 } from 'viem';
@@ -75,6 +76,8 @@ export interface ChainState {
   sent: Array<{ chainId: number; to: Address; data: Hex; value: bigint }>;
   calls: Array<{ to: string; data: Hex; from?: string; value?: bigint }>;
   receipts: Map<string, unknown>;
+  /** Collections whose transfer validator refuses the OpenSea conduit as caller. */
+  conduitBlocked: Set<string>;
 }
 
 export function newChainState(): ChainState {
@@ -94,6 +97,7 @@ export function newChainState(): ChainState {
     sent: [],
     calls: [],
     receipts: new Map(),
+    conduitBlocked: new Set(),
   };
 }
 
@@ -232,6 +236,10 @@ function ethCall(state: ChainState, call: { to: string; data: Hex; from?: string
     case 'balanceOf': return encodeFunctionResult({ abi: NFT_ABI, functionName: 'balanceOf', result: state.balances1155.get(`${to}:${decoded.args[1]}`) ?? 0n });
     case 'isApprovedForAll': return encodeFunctionResult({ abi: NFT_ABI, functionName: 'isApprovedForAll', result: state.approvals.has(to) && (decoded.args[1] as string).toLowerCase() === OPENSEA_CONDUIT_ADDRESS });
     case 'supportsInterface': return encodeFunctionResult({ abi: NFT_ABI, functionName: 'supportsInterface', result: state.erc1155.has(to) });
+    case 'transferFrom':
+    case 'safeTransferFrom':
+      if (call.from?.toLowerCase() === OPENSEA_CONDUIT_ADDRESS && state.conduitBlocked.has(to)) throw new RevertError(toFunctionSelector('CreatorTokenTransferValidator__CallerMustBeWhitelisted()'));
+      return '0x';
     default: return '0x';
   }
 }

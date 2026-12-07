@@ -2,7 +2,7 @@ import type { Address } from 'viem';
 
 import { ApiError } from '../api.js';
 import { sendGuardedTx } from '../chain.js';
-import { getOswikiFeeRecipient, OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, ZERO_ADDRESS, type SupportedChainId } from '../constants.js';
+import { getOswikiFeeRecipient, OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, SIGNED_ZONE_ADDRESS, ZERO_ADDRESS, ZERO_BYTES32, type SupportedChainId } from '../constants.js';
 import { native, parsePositiveAmount } from '../format.js';
 import { bpsLabel, Card, inDays, percentLabel, shortHex, type CardPreview } from '../format-card.js';
 import { cancelledOrderHashes } from '../seaport/fulfill.js';
@@ -20,10 +20,11 @@ import {
   REQUIRED_FEE_BPS,
   royaltySourceLabel,
   UNVERIFIED_ROYALTY_LABEL,
+  usesSignedZone,
   verifyListingRoyalty,
 } from '../seaport/listing.js';
 import { applyOpenSeaMarkup, assertOpenSeaTwin, assertTwinCreatorFees, buildOpenSeaOrder, OpenSeaTwinError, usableOpenSeaTerms, type TwinRoyalty } from '../seaport/opensea.js';
-import { buildListingOrder, computeSeaportAmounts, SEAPORT_ITEM_TYPE, serializeOrderComponents, type OrderComponents } from '../seaport/order.js';
+import { buildListingOrder, computeSeaportAmounts, SEAPORT_ITEM_TYPE, SEAPORT_ORDER_TYPE, serializeOrderComponents, type OrderComponents } from '../seaport/order.js';
 import { signSeaportBulkOrders, signSeaportOrder, type SignedSeaportOrder } from '../seaport/sign.js';
 import {
   ADDRESS_RE,
@@ -58,7 +59,7 @@ export interface ListingPlan {
   chainId: SupportedChainId;
   wallet: Address;
   counter: bigint;
-  items: Array<{ contract: Address; tokenId: string; isErc1155: boolean; quantity: bigint; unitPriceWei: bigint }>;
+  items: Array<{ contract: Address; tokenId: string; isErc1155: boolean; quantity: bigint; unitPriceWei: bigint; signedZone: boolean }>;
   approvals: Address[];
   cancels: SeaportCancelTarget[];
   orders: OrderComponents[];
@@ -88,16 +89,21 @@ function sameListedItem(order: OrderComponents, contract: string, tokenId: strin
 }
 
 /** Last check before a listing is signed: our own layout, our fee recipient, bounded fee and royalty. */
-export function assertOwnListingOrder(order: OrderComponents, expected: { chainId: number; offerer: string; contract: string; tokenId: string; quantity: bigint; unitPriceWei: bigint }): void {
+export function assertOwnListingOrder(order: OrderComponents, expected: { chainId: number; offerer: string; contract: string; tokenId: string; quantity: bigint; unitPriceWei: bigint; signedZone?: boolean }): void {
   const fail = (reason: string): never => {
     throw new ListingRequirementsError(reason);
   };
   const offerer = expected.offerer.toLowerCase();
   if (order.offerer !== offerer) fail('offerer is not this wallet');
-  if (order.zone !== ZERO_ADDRESS) fail('zone must be 0');
+  if (order.zone !== (expected.signedZone ? SIGNED_ZONE_ADDRESS : ZERO_ADDRESS) || order.zoneHash !== ZERO_BYTES32) fail(expected.signedZone ? 'zone must be the signed zone' : 'zone must be 0');
   if (order.conduitKey !== OPENSEA_CONDUIT_KEY) fail('unexpected conduit key');
   if (order.offer.length !== 1) fail('exactly one offer item');
   const offer = order.offer[0]!;
+  const isErc1155 = offer.itemType === SEAPORT_ITEM_TYPE.ERC1155;
+  const orderType = expected.signedZone
+    ? (isErc1155 ? SEAPORT_ORDER_TYPE.PARTIAL_RESTRICTED : SEAPORT_ORDER_TYPE.FULL_RESTRICTED)
+    : (isErc1155 ? SEAPORT_ORDER_TYPE.PARTIAL_OPEN : SEAPORT_ORDER_TYPE.FULL_OPEN);
+  if (order.orderType !== orderType) fail('unexpected order type');
   if (offer.token !== expected.contract.toLowerCase() || offer.identifierOrCriteria !== BigInt(expected.tokenId) || offer.startAmount !== expected.quantity || offer.endAmount !== expected.quantity) fail('offer is not the listed NFT');
   const total = orderTotal(order);
   if (total !== expected.unitPriceWei * expected.quantity) fail('total is not the requested price');
@@ -157,7 +163,7 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
   const items = parsed.map(item => {
     const isErc1155 = erc1155.get(item.contract)!;
     if (!isErc1155 && item.quantity !== 1n) throw new GuardError(`${item.contract} is ERC-721: quantity must be 1.`);
-    return { ...item, isErc1155 };
+    return { ...item, isErc1155, signedZone: false };
   });
   await Promise.all(items.map(item => assertHolds(client, offerer, item)));
 
@@ -187,7 +193,8 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
   let belowFloorWei = 0n;
   for (const [index, item] of items.entries()) {
     const requirement = requirementFor(requirements, item.contract, item.tokenId);
-    if (requirement.blocked || blocked.includes(item.contract)) throw new GuardError(`${item.contract} only trades through OpenSea's own zone and cannot be listed on OSWiki. Nothing was signed.`);
+    item.signedZone = usesSignedZone(requirement);
+    if (requirement.blocked || (blocked.includes(item.contract) && !item.signedZone)) throw new GuardError(`${item.contract} only trades through OpenSea's own zone and cannot be listed on OSWiki. Nothing was signed.`);
     const totalWei = item.unitPriceWei * item.quantity;
     checkRoyaltyCap(requirement, totalWei);
     if (params?.minUnitPriceWei && item.unitPriceWei < params.minUnitPriceWei) {
@@ -223,8 +230,9 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
       counter,
       durationSeconds: seconds,
       nowSeconds: Math.floor(ctx.now() / 1000),
+      signedZone: item.signedZone,
     });
-    assertOwnListingOrder(order, { chainId, offerer, contract: item.contract, tokenId: item.tokenId, quantity: item.quantity, unitPriceWei: item.unitPriceWei });
+    assertOwnListingOrder(order, { chainId, offerer, contract: item.contract, tokenId: item.tokenId, quantity: item.quantity, unitPriceWei: item.unitPriceWei, signedZone: item.signedZone });
     orders.push(order);
 
     const check = checkListingPrice(refs, { chainId, contract: item.contract, tokenId: item.tokenId, unitPriceWei: item.unitPriceWei, nowMs: ctx.now() });
@@ -240,13 +248,14 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
       card.row('Royalty', 'none', 2);
     }
     card.row('You receive', native(amounts.seller, chainId), 2);
+    if (item.signedZone) card.text("Listed through Yuga's signed zone (this collection requires it)", 2);
     card.text(`Reference: ${check.references}`, 2);
     for (const warning of check.warnings) card.warn(warning, 2);
     if (floorNote) card.warn(floorNote, 2);
     const below = belowFloor(refs.floor.wei, item.unitPriceWei) * item.quantity;
     belowFloorWei += below;
     if (below > 0n) card.text(belowFloorLabel(refs.floor.wei, below, chainId), 2);
-    aiNotes.push(`${item.contract} #${item.tokenId}: ${royalty.recipient ? `royalty ${native(royalty.wei, chainId)} to ${royalty.recipient}, ${royaltySourceLabel(royalty.source)}` : 'no royalty'}.`);
+    aiNotes.push(`${item.contract} #${item.tokenId}: ${item.signedZone ? `through Yuga's signed zone ${SIGNED_ZONE_ADDRESS} (order type ${order.orderType}), ` : ''}${royalty.recipient ? `royalty ${native(royalty.wei, chainId)} to ${royalty.recipient}, ${royaltySourceLabel(royalty.source)}` : 'no royalty'}.`);
 
     let twin: OrderComponents | null = null;
     if (input.crossListOpenSea) {
@@ -337,7 +346,7 @@ export async function executeListing(ctx: Ctx, plan: ListingPlan, commit: () => 
   const counter = await readSeaportCounter(client, offerer);
   if (counter !== plan.counter) throw new GuardError('Your Seaport counter changed since the preview. Run the preview again.');
   await Promise.all(plan.items.map(item => assertHolds(client, offerer, item)));
-  plan.orders.forEach((order, i) => assertOwnListingOrder(order, { chainId, offerer, contract: plan.items[i]!.contract, tokenId: plan.items[i]!.tokenId, quantity: plan.items[i]!.quantity, unitPriceWei: plan.items[i]!.unitPriceWei }));
+  plan.orders.forEach((order, i) => assertOwnListingOrder(order, { chainId, offerer, contract: plan.items[i]!.contract, tokenId: plan.items[i]!.tokenId, quantity: plan.items[i]!.quantity, unitPriceWei: plan.items[i]!.unitPriceWei, signedZone: plan.items[i]!.signedZone }));
   plan.twins.forEach((twin, i) => {
     if (twin) assertOpenSeaTwin(twin, plan.orders[i]!, plan.twinRoyalties[i]!);
   });

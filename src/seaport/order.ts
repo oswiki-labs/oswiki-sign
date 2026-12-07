@@ -2,10 +2,10 @@ import { randomBytes as nodeRandomBytes } from 'node:crypto';
 
 import type { Address, Hex } from 'viem';
 
-import { OPENSEA_CONDUIT_KEY, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
+import { OPENSEA_CONDUIT_KEY, SIGNED_ZONE_ADDRESS, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
 
 export const SEAPORT_ITEM_TYPE = { NATIVE: 0, ERC20: 1, ERC721: 2, ERC1155: 3, ERC721_WITH_CRITERIA: 4 } as const;
-export const SEAPORT_ORDER_TYPE = { FULL_OPEN: 0, PARTIAL_OPEN: 1 } as const;
+export const SEAPORT_ORDER_TYPE = { FULL_OPEN: 0, PARTIAL_OPEN: 1, FULL_RESTRICTED: 2, PARTIAL_RESTRICTED: 3 } as const;
 
 export const OSWIKI_SALT_MARKER = BigInt(0x4f535749);
 export const LISTING_START_SKEW_SECONDS = 60;
@@ -240,6 +240,7 @@ export interface BuildListingOrderInput {
   durationSeconds: number;
   nowSeconds?: number;
   salt?: bigint;
+  signedZone?: boolean;
 }
 
 function assertDuration(durationSeconds: number, what: string): void {
@@ -276,7 +277,7 @@ export function buildListingOrder(input: BuildListingOrderInput): OrderComponent
 
   return {
     offerer,
-    zone: ZERO_ADDRESS,
+    zone: input.signedZone ? SIGNED_ZONE_ADDRESS : ZERO_ADDRESS,
     offer: [{
       itemType: input.isErc1155 ? SEAPORT_ITEM_TYPE.ERC1155 : SEAPORT_ITEM_TYPE.ERC721,
       token: input.token.toLowerCase() as Address,
@@ -285,7 +286,9 @@ export function buildListingOrder(input: BuildListingOrderInput): OrderComponent
       endAmount: quantity,
     }],
     consideration: buildSeaportConsideration(amounts, offerer, input.feeRecipient),
-    orderType: input.isErc1155 ? SEAPORT_ORDER_TYPE.PARTIAL_OPEN : SEAPORT_ORDER_TYPE.FULL_OPEN,
+    orderType: input.signedZone
+      ? (input.isErc1155 ? SEAPORT_ORDER_TYPE.PARTIAL_RESTRICTED : SEAPORT_ORDER_TYPE.FULL_RESTRICTED)
+      : (input.isErc1155 ? SEAPORT_ORDER_TYPE.PARTIAL_OPEN : SEAPORT_ORDER_TYPE.FULL_OPEN),
     startTime,
     endTime: startTime + BigInt(input.durationSeconds),
     zoneHash: ZERO_BYTES32,

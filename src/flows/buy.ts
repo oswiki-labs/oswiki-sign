@@ -115,7 +115,7 @@ export async function loadOrder(ctx: Ctx, chainId: SupportedChainId, askId: stri
     guarded = { order: gondi.order, value: gondi.costWei, currency: gondi.currency, fees: { sellerWei: gondi.sellerWei, gondiFeeWei: gondi.gondiFeeWei, otherFeesWei: gondi.otherFeesWei } };
   } else {
     if (data.marketplace !== undefined && data.marketplace !== 'oswiki') throw new OswikiOrderGuardError('not served as an OSWiki listing');
-    guarded = { ...assertOswikiSeaportOrder(data, { contract: meta.contract || null, tokenId: meta.tokenId || null }), currency: 'native', fees: null };
+    guarded = { ...assertOswikiSeaportOrder(data, { contract: meta.contract || null, tokenId: meta.tokenId || null, fulfiller: me(ctx) }), currency: 'native', fees: null };
     if (typeof data.data === 'string' && data.data.toLowerCase() !== encodeFulfillAdvancedOrder(guarded.order, me(ctx))) throw new OswikiOrderGuardError('the server calldata does not match the order');
   }
   const params = guarded.order.parameters;
