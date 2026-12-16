@@ -23,6 +23,8 @@ export interface OswikiOrderExpectation {
   contract?: string | null;
   /** The wallet that sends the fill: a signed zone permission must be made out to it. */
   fulfiller?: string | null;
+  /** When given, an expired signed zone permission is refused. */
+  nowSeconds?: number;
 }
 
 export interface GuardedSeaportOrder {
@@ -120,20 +122,35 @@ export function assertOswikiSeaportOrder(data: BuyData, expected: OswikiOrderExp
   const value = (total * numerator) / denominator;
   const sentValue = data.value === undefined || data.value === null ? '' : String(data.value);
   if (!/^\d+$/.test(sentValue) || BigInt(sentValue) !== value) fail('value is not the exact order total');
-  if (signedZone) assertZonePermission(advanced.extraData, item.itemType === 3, expected.fulfiller, fail);
+  if (signedZone) assertZonePermission(advanced.extraData, { isErc1155: item.itemType === 3, fulfiller: expected.fulfiller, identifier: 0n, nowSeconds: expected.nowSeconds }, fail);
   else if (advanced.extraData !== '0x') fail('zone-0 orders carry no extraData');
 
   return { order: advanced, value };
 }
 
-const ZONE_PERMISSION_RE = /^0x00([0-9a-f]{40})[0-9a-f]{16}[0-9a-f]{128}(0[89])0{64}[0-9a-f]{40}$/;
+const ZONE_PERMISSION_RE = /^0x00([0-9a-f]{40})([0-9a-f]{16})[0-9a-f]{128}(0[89])([0-9a-f]{64})([0-9a-f]{40})$/;
 
-/** SIP-7 extraData: version 0, fulfiller, expiry, compact signature, then the ERC-721C / 1155C context naming identifier 0 and a transfer validator. */
-function assertZonePermission(extraData: string, isErc1155: boolean, fulfiller: string | null | undefined, fail: (reason: string) => never): void {
+export interface ZonePermissionExpectation {
+  isErc1155: boolean;
+  fulfiller: string | null | undefined;
+  /** 0 for a listing, the token being sold for an offer. */
+  identifier: bigint;
+  nowSeconds?: number;
+}
+
+/**
+ * SIP-7 extraData: version 0, fulfiller, expiry, compact signature, then the ERC-721C / 1155C context naming
+ * the identifier and a transfer validator. Returns the expiry.
+ */
+export function assertZonePermission(extraData: string, expected: ZonePermissionExpectation, fail: (reason: string) => never): number {
   const match = ZONE_PERMISSION_RE.exec(extraData.toLowerCase());
-  if (!match) return fail('signed zone permission has the wrong shape');
-  if (match[2] !== (isErc1155 ? '09' : '08')) fail('signed zone permission names the wrong token standard');
-  if (!fulfiller || `0x${match[1]}` !== fulfiller.toLowerCase()) fail('signed zone permission is not for this wallet');
+  if (!match || BigInt(`0x${match[4]}`) !== expected.identifier) return fail('signed zone permission has the wrong shape');
+  if (match[3] !== (expected.isErc1155 ? '09' : '08')) fail('signed zone permission names the wrong token standard');
+  if (!expected.fulfiller || `0x${match[1]}` !== expected.fulfiller.toLowerCase()) fail('signed zone permission is not for this wallet');
+  if (/^0+$/.test(match[5]!)) fail('signed zone permission names no transfer validator');
+  const expiration = Number(BigInt(`0x${match[2]}`));
+  if (expected.nowSeconds !== undefined && expiration <= expected.nowSeconds) fail('signed zone permission has expired');
+  return expiration;
 }
 
 /** askIds are the Seaport struct hash, bare (OpenSea) or prefixed 'oswiki-' / 'gondi-'. */

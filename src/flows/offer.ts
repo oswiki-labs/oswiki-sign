@@ -3,7 +3,7 @@ import { encodeFunctionData, type Address } from 'viem';
 import { WRAPPED_NATIVE_ABI } from '../abi.js';
 import { ApiError } from '../api.js';
 import { sendGuardedTx } from '../chain.js';
-import { getOswikiFeeRecipient, NATIVE_SYMBOL, SEAPORT_ADDRESS, WRAPPED_NATIVE, WRAPPED_SYMBOL, ZERO_ADDRESS, ZERO_BYTES32, type SupportedChainId } from '../constants.js';
+import { getOswikiFeeRecipient, NATIVE_SYMBOL, SEAPORT_ADDRESS, SIGNED_ZONE_ADDRESS, WRAPPED_NATIVE, WRAPPED_SYMBOL, ZERO_ADDRESS, ZERO_BYTES32, type SupportedChainId } from '../constants.js';
 import { native, parsePositiveAmount, wrapped } from '../format.js';
 import { bpsLabel, Card, inDays, percentLabel, shortHex, type CardPreview } from '../format-card.js';
 import {
@@ -40,19 +40,21 @@ export interface OfferPlan {
   counter: bigint;
   wrapWei: bigint;
   requiredAllowanceWei: bigint;
+  /** The collection takes offers only through Yuga's signed zone. */
+  signedZone: boolean;
   orders: OrderComponents[];
 }
 
 const DEFAULT_OFFER_DAYS = 7;
 
-/** Last check before an offer is signed: WETH/WAPE to Seaport only (conduit 0), zone 0, fixed amount. */
-function assertOwnOffer(order: OrderComponents, plan: Pick<OfferPlan, 'chainId' | 'wallet' | 'contract' | 'amountWei'>): void {
+/** Last check before an offer is signed: WETH/WAPE to Seaport only (conduit 0), zone 0 FULL_OPEN or the signed zone FULL_RESTRICTED, fixed amount. */
+function assertOwnOffer(order: OrderComponents, plan: Pick<OfferPlan, 'chainId' | 'wallet' | 'contract' | 'amountWei' | 'signedZone'>): void {
   const currency = WRAPPED_NATIVE[plan.chainId];
   const fail = (reason: string): never => {
     throw new OfferRequirementsError(reason);
   };
   if (order.offerer !== plan.wallet) fail('offerer is not this wallet');
-  if (order.zone !== ZERO_ADDRESS || order.conduitKey !== ZERO_BYTES32 || order.orderType !== 0) fail('unexpected order type');
+  if (order.zone !== (plan.signedZone ? SIGNED_ZONE_ADDRESS : ZERO_ADDRESS) || order.zoneHash !== ZERO_BYTES32 || order.conduitKey !== ZERO_BYTES32 || order.orderType !== (plan.signedZone ? 2 : 0)) fail('unexpected order type');
   if (order.offer.length !== 1 || order.offer[0]!.token !== currency || order.offer[0]!.startAmount !== plan.amountWei || order.offer[0]!.endAmount !== plan.amountWei) fail('offer must be the exact wrapped amount');
   if (order.consideration[0]?.token !== plan.contract || order.consideration[0]?.recipient !== plan.wallet) fail('the NFT must come to this wallet');
   const fee = order.consideration[1];
@@ -138,8 +140,9 @@ export async function previewOffer(ctx: Ctx, input: OfferInput): Promise<CardPre
     counter: funding.counter,
     durationSeconds: seconds,
     nowSeconds: Math.floor(ctx.now() / 1000),
+    signedZone: requirement.signedZone,
   }));
-  const plan: OfferPlan = { kind: 'offer', chainId, wallet: offerer, offerKind, contract, tokenId, amountWei, quantity, counter: funding.counter, wrapWei, requiredAllowanceWei, orders };
+  const plan: OfferPlan = { kind: 'offer', chainId, wallet: offerer, offerKind, contract, tokenId, amountWei, quantity, counter: funding.counter, wrapWei, requiredAllowanceWei, signedZone: requirement.signedZone, orders };
   for (const order of orders) assertOwnOffer(order, plan);
 
   const name = collectionName || shortHex(contract);
@@ -149,8 +152,9 @@ export async function previewOffer(ctx: Ctx, input: OfferInput): Promise<CardPre
   if (quantity > 1) card.row('Each', wrapped(amountWei, chainId), 2);
   card.row(`OSWiki fee ${bpsLabel(REQUIRED_FEE_BPS)}`, `−${wrapped(requirement.feeWeiBig, chainId)}`, 2)
     .row(requirement.royaltyWeiBig > 0n ? `Royalty ${percentLabel(requirement.royaltyWeiBig, amountWei)}` : 'Royalty', requirement.royaltyWeiBig > 0n ? `−${wrapped(requirement.royaltyWeiBig, chainId)}` : 'none', 2)
-    .row(quantity > 1 ? 'Each seller receives' : 'Seller receives', wrapped(requirement.sellerNetWeiBig, chainId), 2)
-    .rule();
+    .row(quantity > 1 ? 'Each seller receives' : 'Seller receives', wrapped(requirement.sellerNetWeiBig, chainId), 2);
+  if (plan.signedZone) card.text('Offered through Yuga\'s signed zone (this collection requires it)', 2);
+  card.rule();
   if (wrapWei > 0n) card.row('First wrap (1 transaction)', `${native(wrapWei, chainId)} → ${WRAPPED_SYMBOL[chainId]}`);
   else card.text(`No wrap needed (${wrapped(funding.wrappedBalance, chainId)} available).`);
   if (approve) {
@@ -163,7 +167,7 @@ export async function previewOffer(ctx: Ctx, input: OfferInput): Promise<CardPre
     .text(`Signing is free; ${offerKind === 'item' ? 'the owner' : 'any holder'} can accept until it expires or you cancel it.`)
     .details([`Seaport ${shortHex(SEAPORT_ADDRESS)}`, `counter ${funding.counter}`, `${WRAPPED_SYMBOL[chainId]} ${shortHex(WRAPPED_NATIVE[chainId]!)}`, `collection ${shortHex(contract)}`]);
   const note = [
-    `${offerKind === 'item' ? `Item offer on ${contract} #${tokenId}` : `${quantity} collection offer${quantity === 1 ? '' : 's'} on ${contract} (any token)`}.`,
+    `${offerKind === 'item' ? `Item offer on ${contract} #${tokenId}` : `${quantity} collection offer${quantity === 1 ? '' : 's'} on ${contract} (any token)`}${plan.signedZone ? `, through Yuga's signed zone ${SIGNED_ZONE_ADDRESS} (order type 2)` : ''}.`,
     approve ? `Approves exactly ${wrapped(requiredAllowanceWei, chainId)} to Seaport ${SEAPORT_ADDRESS}.` : '',
   ].filter(Boolean);
   return { text: card.render(), plan, note };

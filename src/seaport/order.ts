@@ -399,9 +399,10 @@ export interface BuildOfferOrderInput {
   durationSeconds: number;
   nowSeconds?: number;
   salt?: bigint;
+  signedZone?: boolean;
 }
 
-/** Bidder order: one ERC-20 offer item, zone 0, conduitKey 0 (the allowance goes to Seaport itself), FULL_OPEN. */
+/** Bidder order: one ERC-20 offer item, conduitKey 0 (the allowance goes to Seaport itself); zone 0 FULL_OPEN, or the signed zone FULL_RESTRICTED. */
 export function buildOfferOrder(input: BuildOfferOrderInput): OrderComponents {
   if (!ADDRESS_RE.test(input.offerer)) throw new Error('Invalid bidder address');
   if (input.counter < 0n) throw new Error('Invalid Seaport counter');
@@ -421,7 +422,7 @@ export function buildOfferOrder(input: BuildOfferOrderInput): OrderComponents {
 
   return {
     offerer,
-    zone: ZERO_ADDRESS,
+    zone: input.signedZone ? SIGNED_ZONE_ADDRESS : ZERO_ADDRESS,
     offer: [{
       itemType: SEAPORT_ITEM_TYPE.ERC20,
       token: input.currency.toLowerCase() as Address,
@@ -439,7 +440,7 @@ export function buildOfferOrder(input: BuildOfferOrderInput): OrderComponents {
       amounts,
       feeRecipient: input.feeRecipient,
     }),
-    orderType: SEAPORT_ORDER_TYPE.FULL_OPEN,
+    orderType: input.signedZone ? SEAPORT_ORDER_TYPE.FULL_RESTRICTED : SEAPORT_ORDER_TYPE.FULL_OPEN,
     startTime,
     endTime: startTime + BigInt(input.durationSeconds),
     zoneHash: ZERO_BYTES32,

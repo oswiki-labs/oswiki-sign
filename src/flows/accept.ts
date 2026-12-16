@@ -1,12 +1,13 @@
 import type { Address } from 'viem';
 
 import { sendGuardedTx } from '../chain.js';
-import { getOswikiFeeRecipient, SEAPORT_ADDRESS, type SupportedChainId } from '../constants.js';
+import { getOswikiFeeRecipient, SEAPORT_ADDRESS, SIGNED_ZONE_ADDRESS, type SupportedChainId } from '../constants.js';
 import { wrapped } from '../format.js';
 import { Card, percentLabel, shortHex, type CardPreview } from '../format-card.js';
 import { findOfferFulfilledEvent, orderHashFromAskId, revertMessage } from '../seaport/fulfill.js';
 import { readConduitApproval, readOnchainRoyalty, readSeaportCounter, royaltySourceLabel, UNVERIFIED_ROYALTY_LABEL, verifyRoyalty, type VerifiedRoyalty } from '../seaport/listing.js';
 import { assertOswikiSeaportOffer, encodeOfferAccept, type GuardedOfferAccept } from '../seaport/offer.js';
+import { isOpenSeaAcceptStale } from '../seaport/opensea-offer.js';
 import { SEAPORT_ITEM_TYPE, type OfferKind, type SeaportConsiderationItem } from '../seaport/order.js';
 import { ADDRESS_RE, assertCollectionAllowed, assertHolds, chainOf, GuardError, me, ORDER_ID_RE, probeConduit, setApprovalData, TOKEN_ID_RE, type Ctx } from './common.js';
 import { applyMinFloor, belowFloor, belowFloorLabel, fetchFloor } from './references.js';
@@ -51,7 +52,15 @@ export async function checkAcceptRoyalty(ctx: Ctx, chainId: SupportedChainId, bi
   }, false);
 }
 
-async function loadAccept(ctx: Ctx, chainId: SupportedChainId, bidId: string, tokenId: string): Promise<{ guarded: GuardedOfferAccept; maker: Address; offerKind: OfferKind }> {
+interface LoadedAccept {
+  guarded: GuardedOfferAccept;
+  maker: Address;
+  offerKind: OfferKind;
+  fetchedAt: number;
+}
+
+async function loadAccept(ctx: Ctx, chainId: SupportedChainId, bidId: string, tokenId: string): Promise<LoadedAccept> {
+  const fetchedAt = ctx.now();
   const meta = await ctx.api.bid(chainId, bidId);
   if (!ADDRESS_RE.test(meta.maker) || !ADDRESS_RE.test(meta.contract)) throw new GuardError(`Offer ${bidId} has no readable maker or collection.`);
   const offerKind: OfferKind | null = meta.kind === 'single-token' || meta.kind === 'item' ? 'item' : meta.kind === 'collection' ? 'collection' : null;
@@ -63,8 +72,10 @@ async function loadAccept(ctx: Ctx, chainId: SupportedChainId, bidId: string, to
     readSeaportCounter(ctx.chains.client(chainId), maker),
   ]);
   const guarded = assertOswikiSeaportOffer(data, { chainId, bidId, maker, fulfiller: me(ctx), contract: meta.contract, tokenId, kind: offerKind, counter, nowSeconds: Math.floor(ctx.now() / 1000) });
-  return { guarded, maker, offerKind };
+  return { guarded, maker, offerKind, fetchedAt };
 }
+
+const isSignedZone = (guarded: GuardedOfferAccept) => guarded.bidOrder.zone === SIGNED_ZONE_ADDRESS;
 
 export async function previewAcceptOffer(ctx: Ctx, input: { chainId: number; bidId: string; tokenId: string; allowNoFloor?: boolean }): Promise<CardPreview<AcceptPlan>> {
   const chainId = chainOf(input.chainId);
@@ -83,7 +94,7 @@ export async function previewAcceptOffer(ctx: Ctx, input: { chainId: number; bid
     probeConduit(client, me(ctx), item),
     fetchFloor(ctx, chainId, guarded.contract),
   ]);
-  if (probe === 'blocked') throw new GuardError('This collection blocks transfers through the OpenSea conduit, so the offer cannot be accepted here.');
+  if (probe === 'blocked' && !isSignedZone(guarded)) throw new GuardError('This collection blocks transfers through the OpenSea conduit, so the offer cannot be accepted here.');
   const floorNote = applyMinFloor(floor, guarded.amounts.sellerNetWei, ctx.config.minListFloorPct, chainId, 'Your payout from this offer', input.allowNoFloor === true);
   const royalty = await checkAcceptRoyalty(ctx, chainId, { contract: guarded.contract, consideration: guarded.bidOrder.consideration, offerWei: guarded.amounts.offerWei }, input.tokenId);
 
@@ -125,6 +136,7 @@ export async function previewAcceptOffer(ctx: Ctx, input: { chainId: number; bid
     card.row('Royalty', 'none', 2);
   }
   card.row('You receive', wrapped(sellerNetWei, chainId));
+  if (isSignedZone(guarded)) card.text('Through Yuga\'s signed zone (this collection requires it)', 2);
   if (floor.warning) card.warn(floor.warning, 2);
   if (floorNote) card.warn(floorNote, 2);
   if (plan.belowFloorWei > 0n) card.text(belowFloorLabel(floor.wei, plan.belowFloorWei, chainId), 2);
@@ -135,18 +147,26 @@ export async function previewAcceptOffer(ctx: Ctx, input: { chainId: number; bid
   const note = [
     `Accepting ${offerKind} offer ${input.bidId} from ${maker}: sell ${guarded.contract} #${input.tokenId}.`,
     royalty.recipient ? `Royalty ${wrapped(royalty.wei, chainId)} to ${royalty.recipient}, ${royaltySourceLabel(royalty.source)}.` : 'No royalty.',
-    `One transaction to Seaport ${SEAPORT_ADDRESS}.`,
+    `One transaction to Seaport ${SEAPORT_ADDRESS}${isSignedZone(guarded) ? `, through Yuga's signed zone ${SIGNED_ZONE_ADDRESS} with a permission made out to this wallet` : ''}.`,
   ];
   return { text: card.render(), plan, note };
+}
+
+/** Fresh accept data that still sells the planned token to the planned maker for the planned amounts. */
+async function confirmAccept(ctx: Ctx, plan: AcceptPlan): Promise<LoadedAccept> {
+  const loaded = await loadAccept(ctx, plan.chainId, plan.bidId, plan.tokenId);
+  const { guarded, maker } = loaded;
+  if (maker !== plan.maker || guarded.contract !== plan.contract || guarded.amounts.sellerNetWei !== plan.sellerNetWei || guarded.amounts.offerWei !== plan.offerWei || royaltyLeg(guarded.bidOrder.consideration, plan.chainId).recipient !== plan.royaltyRecipient) {
+    throw new GuardError('The offer changed since the preview. Run the preview again.');
+  }
+  return loaded;
 }
 
 export async function executeAcceptOffer(ctx: Ctx, plan: AcceptPlan, commit: () => void): Promise<string> {
   const { chainId } = plan;
   if (plan.wallet !== me(ctx)) throw new GuardError('This plan was made for another wallet.');
-  const { guarded, maker } = await loadAccept(ctx, chainId, plan.bidId, plan.tokenId);
-  if (maker !== plan.maker || guarded.contract !== plan.contract || guarded.amounts.sellerNetWei !== plan.sellerNetWei || guarded.amounts.offerWei !== plan.offerWei || royaltyLeg(guarded.bidOrder.consideration, chainId).recipient !== plan.royaltyRecipient) {
-    throw new GuardError('The offer changed since the preview. Run the preview again.');
-  }
+  let accept = await confirmAccept(ctx, plan);
+  const { guarded } = accept;
   assertCollectionAllowed(ctx.config, guarded.contract);
   const client = ctx.chains.client(chainId);
   const item = { contract: guarded.contract, tokenId: plan.tokenId, isErc1155: plan.isErc1155, quantity: 1n };
@@ -160,9 +180,11 @@ export async function executeAcceptOffer(ctx: Ctx, plan: AcceptPlan, commit: () 
     if (!approved) {
       const approval = await txStep(log, `Approve the OpenSea conduit on ${guarded.contract}`, () => sendGuardedTx(ctx.chains, ctx.account, { chainId, to: guarded.contract, data: setApprovalData(), value: 0n }, nftContracts));
       log.push(`Approved the OpenSea conduit on ${guarded.contract} (tx ${approval.hash}).`);
-      if (await probeConduit(client, me(ctx), item) === 'blocked') throw new GuardError('This collection blocks transfers through the OpenSea conduit; the offer was not accepted.');
+      if (!isSignedZone(guarded) && await probeConduit(client, me(ctx), item) === 'blocked') throw new GuardError('This collection blocks transfers through the OpenSea conduit; the offer was not accepted.');
     }
-    const sent = await txStep(log, 'Accept the offer', () => sendGuardedTx(ctx.chains, ctx.account, { chainId, to: SEAPORT_ADDRESS, data: encodeOfferAccept(guarded), value: 0n }, nftContracts));
+    if (isOpenSeaAcceptStale(accept.fetchedAt, accept.guarded, ctx.now())) accept = await confirmAccept(ctx, plan);
+    const data = encodeOfferAccept(accept.guarded);
+    const sent = await txStep(log, 'Accept the offer', () => sendGuardedTx(ctx.chains, ctx.account, { chainId, to: SEAPORT_ADDRESS, data, value: 0n }, nftContracts));
     const filled = findOfferFulfilledEvent(sent.logs, orderHashFromAskId(plan.bidId)!, { token: guarded.contract, identifier: BigInt(plan.tokenId) });
     log.push(filled
       ? `Sold ${guarded.contract} #${plan.tokenId} for ${wrapped(plan.sellerNetWei, chainId)} net (tx ${sent.hash}).`

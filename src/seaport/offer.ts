@@ -9,8 +9,8 @@ import {
   type SeaportCriteriaResolver,
   type SeaportFulfillment,
 } from '../abi.js';
-import { getOswikiFeeRecipient, OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, WRAPPED_NATIVE, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
-import { orderHashFromAskId } from './fulfill.js';
+import { getOswikiFeeRecipient, OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, SIGNED_ZONE_ADDRESS, WRAPPED_NATIVE, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
+import { assertZonePermission, orderHashFromAskId } from './fulfill.js';
 import { MAX_ROYALTY_BPS, MAX_SEAPORT_FEE_BPS, readSeaportCounter, REQUIRED_FEE_BPS } from './listing.js';
 import {
   computeOfferAmounts,
@@ -54,6 +54,9 @@ export interface OfferRequirementsItem {
   royaltyRecipient: string | null;
   royaltyWei: string;
   sellerNetWei: string;
+  /** Only on collections that take offers through the signed zone, always with orderType 2. */
+  zone?: string;
+  orderType?: number;
 }
 
 export interface OfferRequirements {
@@ -95,7 +98,7 @@ export interface CheckedOfferRequirements {
   feeRecipient: Address;
   openOffersWei: bigint;
   requiredAllowanceWei: bigint;
-  items: Array<OfferRequirementsItem & { feeWeiBig: bigint; royaltyWeiBig: bigint; sellerNetWeiBig: bigint }>;
+  items: Array<OfferRequirementsItem & { feeWeiBig: bigint; royaltyWeiBig: bigint; sellerNetWeiBig: bigint; signedZone: boolean }>;
 }
 
 /** Seaport, the conduit keys, the currency and the fee recipient must be our constants; every amount must add up. */
@@ -129,6 +132,11 @@ export function assertOfferRequirements(
     if (request.kind === 'item' ? String(item.tokenId) !== String(request.tokenId) : item.tokenId !== null) fail('item mismatch');
     if (request.kind === 'collection' && item.isErc1155) fail('collection offers are ERC-721 only');
     if (item.royaltyRecipient !== null && !ADDRESS_RE.test(item.royaltyRecipient ?? '')) fail('invalid royalty recipient');
+    const signedZone = item.zone !== undefined || item.orderType !== undefined;
+    if (signedZone) {
+      if (typeof item.zone !== 'string' || item.zone.toLowerCase() !== SIGNED_ZONE_ADDRESS) fail('unexpected zone');
+      if (item.orderType !== 2) fail('unexpected order type');
+    }
 
     const feeWeiBig = uintString(item.feeWei, 'fee', fail);
     const royaltyWeiBig = uintString(item.royaltyWei, 'royalty', fail);
@@ -143,7 +151,7 @@ export function assertOfferRequirements(
       return fail('fee and royalty exceed the offer');
     }
     if (amounts.sellerNetWei !== sellerNetWeiBig) fail('seller net mismatch');
-    return { ...item, feeWeiBig, royaltyWeiBig: amounts.royaltyWei, sellerNetWeiBig };
+    return { ...item, feeWeiBig, royaltyWeiBig: amounts.royaltyWei, sellerNetWeiBig, signedZone };
   });
 
   return { currency, feeRecipient, openOffersWei, requiredAllowanceWei, items };
@@ -212,22 +220,28 @@ interface GuardedBase {
   currency: Address;
   contract: Address;
   tokenId: bigint;
+  /** Earliest end of the bid, the seller mirror and the signed zone permission. */
+  expiresAt: number;
 }
 
-export interface GuardedItemAccept extends GuardedBase {
+/** A plain item offer: fulfillBasicOrder. */
+export interface GuardedBasicAccept extends GuardedBase {
   kind: 'item';
+  route: 'basic';
   basicOrderParameters: BasicOrderParameters;
 }
 
-export interface GuardedCollectionAccept extends GuardedBase {
-  kind: 'collection';
+/** A collection offer, or an item offer through the signed zone: matchAdvancedOrders with the seller mirror. */
+export interface GuardedMatchAccept extends GuardedBase {
+  kind: OfferKind;
+  route: 'match';
   orders: SeaportAdvancedOrder[];
   criteriaResolvers: SeaportCriteriaResolver[];
   fulfillments: SeaportFulfillment[];
   recipient: Address;
 }
 
-export type GuardedOfferAccept = GuardedItemAccept | GuardedCollectionAccept;
+export type GuardedOfferAccept = GuardedBasicAccept | GuardedMatchAccept;
 
 function sameAddress(a: unknown, b: string): boolean {
   return typeof a === 'string' && a.toLowerCase() === b.toLowerCase();
@@ -277,13 +291,16 @@ function bidOrderFromBasic(params: Record<string, unknown>, fail: (reason: strin
 
 function assertBidOrder(
   order: SeaportOrderParametersStrict,
-  ctx: { kind: OfferKind; maker: string; contract: Address; tokenId: bigint; currency: Address; feeRecipient: string; amounts: GuardedOfferAmounts },
+  ctx: { kind: OfferKind; maker: string; contract: Address; tokenId: bigint; currency: Address; feeRecipient: string; amounts: GuardedOfferAmounts; allowSignedZone?: boolean },
   fail: (reason: string) => never,
 ): void {
   if (order.offerer !== ctx.maker.toLowerCase()) fail('offerer is not the bid maker');
-  if (order.zone !== ZERO_ADDRESS || order.zoneHash !== ZERO_BYTES32) fail('zone must be 0');
+  const signedZone = ctx.allowSignedZone === true && order.zone === SIGNED_ZONE_ADDRESS;
+  if (!signedZone && order.zone !== ZERO_ADDRESS) fail('zone must be 0');
+  if (order.zoneHash !== ZERO_BYTES32) fail(signedZone ? 'signed zone offers take no zoneHash' : 'zone must be 0');
   if (order.conduitKey !== ZERO_BYTES32) fail('offer conduitKey must be 0');
-  if (order.orderType !== 0) fail('orderType must be FULL_OPEN');
+  if (signedZone && order.orderType !== 2) fail('signed zone offers must be FULL_RESTRICTED');
+  if (!signedZone && order.orderType !== 0) fail('orderType must be FULL_OPEN');
 
   if (order.offer.length !== 1) fail('exactly one offer item required');
   const offer = order.offer[0]!;
@@ -392,14 +409,18 @@ interface OfferPairContext {
 
 interface CheckedOfferPair {
   bidOrder: SeaportOrderParametersStrict;
+  signedZone: boolean;
   orders: [SeaportAdvancedOrder, SeaportAdvancedOrder];
   criteriaResolvers: SeaportCriteriaResolver[];
   fulfillments: SeaportFulfillment[];
+  /** Earliest end of the bid, the mirror and the signed zone permission. */
+  expiresAt: number;
 }
 
 /**
  * A signed bid and the seller's unsigned mirror as one match pair. A collection offer resolves its
  * criteria to the token and is ERC-721 only; an item offer's mirror gives the bid's own item type.
+ * A signed zone bid carries the zone's permission for this seller and this token.
  */
 function checkOfferPair(
   raw: { bid: unknown; mirror: unknown; criteriaResolvers: unknown; fulfillments: unknown },
@@ -417,10 +438,19 @@ function checkOfferPair(
   } catch (err) {
     return fail((err as Error).message);
   }
-  assertBidOrder(bidOrder, { kind: ctx.kind, maker: ctx.maker, contract, tokenId, currency, feeRecipient: ctx.feeRecipient, amounts }, fail);
+  assertBidOrder(bidOrder, { kind: ctx.kind, maker: ctx.maker, contract, tokenId, currency, feeRecipient: ctx.feeRecipient, amounts, allowSignedZone: true }, fail);
+  const signedZone = bidOrder.zone === SIGNED_ZONE_ADDRESS;
+  const now = ctx.nowSeconds ?? Math.floor(Date.now() / 1000);
+  let permissionExpiry: number | null = null;
   for (const order of [bidAdvanced, mirrorAdvanced]) {
     if (smallInt(order.numerator) !== 1 || smallInt(order.denominator) !== 1) fail('orders must fill whole');
-    if (order.extraData !== '0x') fail('zone-0 orders carry no extraData');
+    if (order === bidAdvanced && signedZone) {
+      if (typeof order.extraData !== 'string') fail('signed zone permission has the wrong shape');
+      const isErc1155 = bidOrder.consideration[0]!.itemType === SEAPORT_ITEM_TYPE.ERC1155;
+      permissionExpiry = assertZonePermission(order.extraData as string, { isErc1155, fulfiller, identifier: tokenId, nowSeconds: now }, fail);
+    } else if (order.extraData !== '0x') {
+      fail('zone-0 orders carry no extraData');
+    }
   }
   if (typeof bidAdvanced.signature !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(bidAdvanced.signature)) fail('missing bid signature');
 
@@ -445,8 +475,7 @@ function checkOfferPair(
     || mirrorConsideration[0]!.endAmount !== amounts.sellerNetWei
     || mirrorConsideration[0]!.recipient !== fulfiller) fail('mirror must ask exactly the seller net');
   if (mirrorOrder.totalOriginalConsiderationItems !== 1n) fail('mirror totalOriginalConsiderationItems mismatch');
-  const now = BigInt(ctx.nowSeconds ?? Math.floor(Date.now() / 1000));
-  if (mirrorOrder.endTime <= now || mirrorOrder.startTime > now + 300n) fail('mirror is outside its time window');
+  if (mirrorOrder.endTime <= BigInt(now) || mirrorOrder.startTime > BigInt(now) + 300n) fail('mirror is outside its time window');
 
   const resolvers = raw.criteriaResolvers;
   if (ctx.kind === 'collection') {
@@ -465,14 +494,17 @@ function checkOfferPair(
   if (!sameFulfillments(raw.fulfillments, layout)) fail('unexpected fulfillments');
 
   const component = (orderIndex: number, itemIndex: number) => ({ orderIndex: BigInt(orderIndex), itemIndex: BigInt(itemIndex) });
+  const endTime = Number(bidOrder.endTime < mirrorOrder.endTime ? bidOrder.endTime : mirrorOrder.endTime);
   return {
     bidOrder,
+    signedZone,
     orders: [
-      { parameters: bidOrder, numerator: 1n, denominator: 1n, signature: bidAdvanced.signature as Hex, extraData: '0x' },
+      { parameters: bidOrder, numerator: 1n, denominator: 1n, signature: bidAdvanced.signature as Hex, extraData: signedZone ? (bidAdvanced.extraData as string).toLowerCase() as Hex : '0x' },
       { parameters: mirrorOrder, numerator: 1n, denominator: 1n, signature: '0x', extraData: '0x' },
     ],
     criteriaResolvers: ctx.kind === 'collection' ? [{ orderIndex: 0n, side: 1, index: 0n, identifier: tokenId, criteriaProof: [] }] : [],
     fulfillments: layout.map(([offer, consideration]) => ({ offerComponents: [component(...offer)], considerationComponents: [component(...consideration)] })),
+    expiresAt: permissionExpiry === null ? endTime : Math.min(endTime, permissionExpiry),
   };
 }
 
@@ -511,7 +543,7 @@ export interface GuardedOswikiPair {
   currency: Address;
   contract: Address;
   tokenId: bigint;
-  /** Earliest end of the bid and the mirror. */
+  /** Earliest end of the bid, the mirror and the signed zone permission. */
   expiresAt: number;
 }
 
@@ -546,7 +578,6 @@ export function assertOswikiPair(pair: OswikiPairData, expected: OswikiPairExpec
   const orderHash = hashOrderComponents({ ...components, counter: expected.counter }).toLowerCase() as Hex;
   if (typeof pair.bidId !== 'string' || pair.bidId.toLowerCase() !== `oswiki-${orderHash}`) fail('order does not hash to this offer');
 
-  const endTime = order.parameters.endTime < mirror.parameters.endTime ? order.parameters.endTime : mirror.parameters.endTime;
   return {
     bidId: (pair.bidId as string).toLowerCase(),
     kind,
@@ -560,13 +591,14 @@ export function assertOswikiPair(pair: OswikiPairData, expected: OswikiPairExpec
     currency,
     contract,
     tokenId,
-    expiresAt: Number(endTime),
+    expiresAt: checked.expiresAt,
   };
 }
 
 /**
  * Accept-side check: the bid, the seller's mirror order, resolvers and fulfillments must be
  * exactly the contract layout, and the bid must hash to its id under the live counter.
+ * A plain item offer fills through the basic route; a signed zone item offer and every collection offer through the match.
  */
 export function assertOswikiSeaportOffer(data: AcceptOfferData, expected: OfferAcceptExpectation): GuardedOfferAccept {
   const fail = (reason: string): never => {
@@ -589,7 +621,7 @@ export function assertOswikiSeaportOffer(data: AcceptOfferData, expected: OfferA
   const amounts = readAmounts(data.amounts, fail);
 
   let guarded: GuardedOfferAccept;
-  if (data.kind === 'item') {
+  if (data.kind === 'item' && data.method !== 'matchAdvancedOrders') {
     if (data.method !== 'fulfillBasicOrder_efficient_6GL6yc') fail('item offers fill through the basic route');
     const params = data.basicOrderParameters ?? fail('missing basic order parameters');
     const bidOrder = bidOrderFromBasic(params, fail);
@@ -597,20 +629,24 @@ export function assertOswikiSeaportOffer(data: AcceptOfferData, expected: OfferA
     if (!sameAddress(params.fulfillerConduitKey, OPENSEA_CONDUIT_KEY)) fail('fulfillerConduitKey must be the OpenSea key');
     if (smallInt(params.totalOriginalAdditionalRecipients) !== bidOrder.consideration.length - 1) fail('totalOriginalAdditionalRecipients mismatch');
     if (typeof params.signature !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(params.signature)) fail('missing signature');
-    guarded = { kind: 'item', bidId: expected.bidId, bidOrder, amounts, currency, contract, tokenId, basicOrderParameters: basicParametersFrom(bidOrder, params.signature as Hex) };
-  } else if (data.kind === 'collection') {
+    guarded = { kind: 'item', route: 'basic', bidId: expected.bidId, bidOrder, amounts, currency, contract, tokenId, expiresAt: Number(bidOrder.endTime), basicOrderParameters: basicParametersFrom(bidOrder, params.signature as Hex) };
+  } else if (data.kind === 'item' || data.kind === 'collection') {
+    const kind: OfferKind = data.kind;
     if (data.method !== 'matchAdvancedOrders') fail('collection offers fill through matchAdvancedOrders');
+    const bidZone = Array.isArray(data.orders) ? (data.orders[0] as { parameters?: { zone?: unknown } } | null)?.parameters?.zone : undefined;
+    if (kind === 'item' && !sameAddress(bidZone, SIGNED_ZONE_ADDRESS)) fail('item offers fill through the basic route');
     if (!Array.isArray(data.orders) || data.orders.length !== 2) fail('exactly two orders required');
     const [bid, mirror] = data.orders as [unknown, unknown];
     const pair = checkOfferPair(
       { bid, mirror, criteriaResolvers: data.criteriaResolvers, fulfillments: data.fulfillments },
-      { kind: 'collection', maker: expected.maker, fulfiller, contract, tokenId, currency, feeRecipient, amounts, nowSeconds: expected.nowSeconds },
+      { kind, maker: expected.maker, fulfiller, contract, tokenId, currency, feeRecipient, amounts, nowSeconds: expected.nowSeconds },
       fail,
     );
     if (!sameAddress(data.recipient, fulfiller)) fail('recipient must be you');
 
     guarded = {
-      kind: 'collection',
+      kind,
+      route: 'match',
       bidId: expected.bidId,
       bidOrder: pair.bidOrder,
       amounts,
@@ -621,6 +657,7 @@ export function assertOswikiSeaportOffer(data: AcceptOfferData, expected: OfferA
       criteriaResolvers: pair.criteriaResolvers,
       fulfillments: pair.fulfillments,
       recipient: fulfiller,
+      expiresAt: pair.expiresAt,
     };
   } else {
     return fail('unknown offer kind');
@@ -633,6 +670,6 @@ export function assertOswikiSeaportOffer(data: AcceptOfferData, expected: OfferA
 
 /** Local calldata for a guarded accept (OSWiki domain tag appended); backend calldata is never sent. */
 export function encodeOfferAccept(guarded: GuardedOfferAccept): Hex {
-  if (guarded.kind === 'item') return encodeBasicOrder(guarded.basicOrderParameters);
+  if (guarded.route === 'basic') return encodeBasicOrder(guarded.basicOrderParameters);
   return encodeMatchAdvancedOrders(guarded.orders, guarded.criteriaResolvers, guarded.fulfillments, guarded.recipient);
 }

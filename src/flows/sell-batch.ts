@@ -2,7 +2,7 @@ import type { Address } from 'viem';
 
 import { cleanTokenId, cleanWord, sanitizeServerText } from '../api.js';
 import { sendGuardedTx } from '../chain.js';
-import { SEAPORT_ADDRESS, type SupportedChainId } from '../constants.js';
+import { SEAPORT_ADDRESS, SIGNED_ZONE_ADDRESS, type SupportedChainId } from '../constants.js';
 import { wrapped } from '../format.js';
 import { Card, percentLabel, shortHex, type CardPreview } from '../format-card.js';
 import { offersFulfilled, revertMessage } from '../seaport/fulfill.js';
@@ -102,6 +102,11 @@ function plural(count: number): string {
   return `${count} NFT${count === 1 ? '' : 's'}`;
 }
 
+/** Only fills authorized by Yuga's signed zone get past a validator that blocks the bare conduit. */
+function allSignedZone(guarded: Pick<GuardedSellBatch, 'fills'>): boolean {
+  return guarded.fills.every(fill => fill.book === 'oswiki' && fill.order.parameters.zone === SIGNED_ZONE_ADDRESS);
+}
+
 async function simulate(ctx: Ctx, chainId: SupportedChainId, guarded: GuardedSellBatch): Promise<void> {
   try {
     await ctx.chains.client(chainId).call({ account: ctx.account.address, to: SEAPORT_ADDRESS, data: encodeSellBatch(guarded), value: 0n });
@@ -132,7 +137,7 @@ export async function previewSellBatch(ctx: Ctx, input: { chainId: number; contr
     probeConduit(client, wallet, { contract, tokenId: fills[0]!.tokenId.toString(), isErc1155: false, quantity: 1n }),
     fetchFloor(ctx, chainId, contract),
   ]);
-  if (probe === 'blocked') throw new GuardError('This collection blocks transfers through the OpenSea conduit, so its NFTs cannot be sold into offers here.');
+  if (probe === 'blocked' && !allSignedZone(guarded)) throw new GuardError('This collection blocks transfers through the OpenSea conduit, so its NFTs cannot be sold into offers here.');
 
   const floorNotes = new Set<string>();
   let belowFloorWei = 0n;
@@ -267,7 +272,7 @@ export async function executeSellBatch(ctx: Ctx, plan: SellBatchPlan, commit: ()
     if (!approved) {
       const approval = await txStep(log, `Approve the OpenSea conduit on ${contract}`, () => sendGuardedTx(ctx.chains, ctx.account, { chainId, to: contract, data: setApprovalData(), value: 0n }, nftContracts));
       log.push(`Approved the OpenSea conduit on ${contract} (tx ${approval.hash}).`);
-      if (await probeConduit(client, wallet, { contract, tokenId: plan.fills[0]!.tokenId, isErc1155: false, quantity: 1n }) === 'blocked') {
+      if (!allSignedZone(quote.guarded) && await probeConduit(client, wallet, { contract, tokenId: plan.fills[0]!.tokenId, isErc1155: false, quantity: 1n }) === 'blocked') {
         throw new GuardError('This collection blocks transfers through the OpenSea conduit; the NFTs were not sold.');
       }
       quote = await refreshed();
