@@ -9,7 +9,7 @@ import {
   type SeaportCriteriaResolver,
   type SeaportFulfillment,
 } from '../abi.js';
-import { getOswikiFeeRecipient, OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, SIGNED_ZONE_ADDRESS, WRAPPED_NATIVE, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
+import { getOswikiFeeRecipient, OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, SIGNED_ZONE_V2_ADDRESS, WRAPPED_NATIVE, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
 import { assertZonePermission, orderHashFromAskId } from './fulfill.js';
 import { MAX_ROYALTY_BPS, MAX_SEAPORT_FEE_BPS, readSeaportCounter, REQUIRED_FEE_BPS } from './listing.js';
 import {
@@ -24,6 +24,7 @@ import {
   type SeaportOrderParametersStrict,
 } from './order.js';
 import { hashOrderComponents } from './sign.js';
+import { assertZoneRow, isSignedZone, isZoneHashFor } from './zone.js';
 
 export const MAX_OFFERS_PER_REQUEST = 50;
 export const BASIC_ERC721_TO_ERC20_FULL_OPEN = 16;
@@ -56,6 +57,7 @@ export interface OfferRequirementsItem {
   sellerNetWei: string;
   /** Only on collections that take offers through the signed zone, always with orderType 2. */
   zone?: string;
+  zoneHash?: string;
   orderType?: number;
 }
 
@@ -132,9 +134,9 @@ export function assertOfferRequirements(
     if (request.kind === 'item' ? String(item.tokenId) !== String(request.tokenId) : item.tokenId !== null) fail('item mismatch');
     if (request.kind === 'collection' && item.isErc1155) fail('collection offers are ERC-721 only');
     if (item.royaltyRecipient !== null && !ADDRESS_RE.test(item.royaltyRecipient ?? '')) fail('invalid royalty recipient');
-    const signedZone = item.zone !== undefined || item.orderType !== undefined;
+    const signedZone = item.zone !== undefined || item.zoneHash !== undefined || item.orderType !== undefined;
     if (signedZone) {
-      if (typeof item.zone !== 'string' || item.zone.toLowerCase() !== SIGNED_ZONE_ADDRESS) fail('unexpected zone');
+      assertZoneRow(item, fail);
       if (item.orderType !== 2) fail('unexpected order type');
     }
 
@@ -295,9 +297,9 @@ function assertBidOrder(
   fail: (reason: string) => never,
 ): void {
   if (order.offerer !== ctx.maker.toLowerCase()) fail('offerer is not the bid maker');
-  const signedZone = ctx.allowSignedZone === true && order.zone === SIGNED_ZONE_ADDRESS;
+  const signedZone = ctx.allowSignedZone === true && isSignedZone(order.zone);
   if (!signedZone && order.zone !== ZERO_ADDRESS) fail('zone must be 0');
-  if (order.zoneHash !== ZERO_BYTES32) fail(signedZone ? 'signed zone offers take no zoneHash' : 'zone must be 0');
+  if (!isZoneHashFor(order.zone, order.zoneHash)) fail(signedZone ? (order.zone === SIGNED_ZONE_V2_ADDRESS ? 'zoneHash must name the zone signer' : 'signed zone offers take no zoneHash') : 'zone must be 0');
   if (order.conduitKey !== ZERO_BYTES32) fail('offer conduitKey must be 0');
   if (signedZone && order.orderType !== 2) fail('signed zone offers must be FULL_RESTRICTED');
   if (!signedZone && order.orderType !== 0) fail('orderType must be FULL_OPEN');
@@ -439,7 +441,7 @@ function checkOfferPair(
     return fail((err as Error).message);
   }
   assertBidOrder(bidOrder, { kind: ctx.kind, maker: ctx.maker, contract, tokenId, currency, feeRecipient: ctx.feeRecipient, amounts, allowSignedZone: true }, fail);
-  const signedZone = bidOrder.zone === SIGNED_ZONE_ADDRESS;
+  const signedZone = isSignedZone(bidOrder.zone);
   const now = ctx.nowSeconds ?? Math.floor(Date.now() / 1000);
   let permissionExpiry: number | null = null;
   for (const order of [bidAdvanced, mirrorAdvanced]) {
@@ -634,7 +636,7 @@ export function assertOswikiSeaportOffer(data: AcceptOfferData, expected: OfferA
     const kind: OfferKind = data.kind;
     if (data.method !== 'matchAdvancedOrders') fail('collection offers fill through matchAdvancedOrders');
     const bidZone = Array.isArray(data.orders) ? (data.orders[0] as { parameters?: { zone?: unknown } } | null)?.parameters?.zone : undefined;
-    if (kind === 'item' && !sameAddress(bidZone, SIGNED_ZONE_ADDRESS)) fail('item offers fill through the basic route');
+    if (kind === 'item' && !isSignedZone(bidZone)) fail('item offers fill through the basic route');
     if (!Array.isArray(data.orders) || data.orders.length !== 2) fail('exactly two orders required');
     const [bid, mirror] = data.orders as [unknown, unknown];
     const pair = checkOfferPair(

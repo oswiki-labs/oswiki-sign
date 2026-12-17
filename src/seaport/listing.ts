@@ -8,8 +8,8 @@ import {
   OPENSEA_CONDUIT_KEY,
   OSWIKI_FEE_BPS,
   SEAPORT_ADDRESS,
-  SIGNED_ZONE_ADDRESS,
 } from '../constants.js';
+import { assertZoneRow, isSignedZone } from './zone.js';
 
 export const MAX_SEAPORT_FEE_BPS = Math.max(OSWIKI_FEE_BPS, APECHAIN_MIN_FEE_BPS);
 /** The public API always charges the standard fee; anything else from the server is refused. */
@@ -37,6 +37,7 @@ export interface SeaportRequirementsItem {
   royaltyWei: string;
   opensea?: OpenSeaListingTerms | null;
   zone?: string;
+  zoneHash?: string;
   orderType?: { erc721?: number; erc1155?: number };
 }
 
@@ -85,16 +86,18 @@ export function requirementFor(requirements: SeaportRequirements, contract: stri
   if (!item) throw new ListingRequirementsError('missing item');
   if (typeof item.royaltyWei !== 'string' || !UINT_RE.test(item.royaltyWei)) throw new ListingRequirementsError('invalid royalty');
   if (item.royaltyRecipient && !ADDRESS_RE.test(item.royaltyRecipient)) throw new ListingRequirementsError('invalid royalty recipient');
-  if (item.zone !== undefined || item.orderType !== undefined) {
-    if (typeof item.zone !== 'string' || item.zone.toLowerCase() !== SIGNED_ZONE_ADDRESS) throw new ListingRequirementsError('unexpected zone');
+  if (item.zone !== undefined || item.zoneHash !== undefined || item.orderType !== undefined) {
+    assertZoneRow(item, reason => {
+      throw new ListingRequirementsError(reason);
+    });
     if (item.orderType?.erc721 !== 2 || item.orderType?.erc1155 !== 3) throw new ListingRequirementsError('unexpected order type');
   }
   return item;
 }
 
-/** The collection lists only through the signed zone; a checked requirement names nothing else. */
+/** The collection lists only through a signed zone; a checked requirement names nothing else. */
 export function usesSignedZone(item: SeaportRequirementsItem): boolean {
-  return typeof item.zone === 'string' && item.zone.toLowerCase() === SIGNED_ZONE_ADDRESS;
+  return isSignedZone(item.zone);
 }
 
 export function checkRoyaltyCap(item: SeaportRequirementsItem, totalWei: bigint): void {

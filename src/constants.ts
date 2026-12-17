@@ -4,8 +4,9 @@ export const SEAPORT_ADDRESS = '0x0000000000000068f116a894984e2db1123eb395' as c
 export const OPENSEA_CONDUIT_KEY = '0x0000007b02230091a7ed01230072f7006a004d60a8d4e71d599b8104250f0000' as const;
 export const OPENSEA_CONDUIT_ADDRESS = '0x1e0049783f008a0085193e00003d00cd54003c71' as const;
 export const OPENSEA_FEE_RECIPIENT = '0x0000a26b00c1f0df003000390027140000faa719' as const;
-/** Yuga's SIP-7 signed zone, same address on every chain. */
+/** Yuga's SIP-7 signed zones, same addresses on every chain: the first one, and V2, whose orders pin the zone signer in their zoneHash. */
 export const SIGNED_ZONE_ADDRESS = '0x036b00de5a611700acc12f00f1f40000001f0000' as const;
+export const SIGNED_ZONE_V2_ADDRESS = '0x00000000003d91e50fb5383df887a96ea0852c86' as const;
 export const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000' as const;
 export const ZERO_BYTES32 = '0x0000000000000000000000000000000000000000000000000000000000000000' as Hex;
 

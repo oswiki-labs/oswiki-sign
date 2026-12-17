@@ -1,7 +1,7 @@
 import type { Address } from 'viem';
 
 import { sendGuardedTx } from '../chain.js';
-import { getOswikiFeeRecipient, SEAPORT_ADDRESS, SIGNED_ZONE_ADDRESS, type SupportedChainId } from '../constants.js';
+import { getOswikiFeeRecipient, SEAPORT_ADDRESS, type SupportedChainId } from '../constants.js';
 import { wrapped } from '../format.js';
 import { Card, percentLabel, shortHex, type CardPreview } from '../format-card.js';
 import { findOfferFulfilledEvent, orderHashFromAskId, revertMessage } from '../seaport/fulfill.js';
@@ -9,6 +9,7 @@ import { readConduitApproval, readOnchainRoyalty, readSeaportCounter, royaltySou
 import { assertOswikiSeaportOffer, encodeOfferAccept, type GuardedOfferAccept } from '../seaport/offer.js';
 import { isOpenSeaAcceptStale } from '../seaport/opensea-offer.js';
 import { SEAPORT_ITEM_TYPE, type OfferKind, type SeaportConsiderationItem } from '../seaport/order.js';
+import { isSignedZone } from '../seaport/zone.js';
 import { ADDRESS_RE, assertCollectionAllowed, assertHolds, chainOf, GuardError, me, ORDER_ID_RE, probeConduit, setApprovalData, TOKEN_ID_RE, type Ctx } from './common.js';
 import { applyMinFloor, belowFloor, belowFloorLabel, fetchFloor } from './references.js';
 import { afterSends, txStep } from './tx-steps.js';
@@ -75,7 +76,7 @@ async function loadAccept(ctx: Ctx, chainId: SupportedChainId, bidId: string, to
   return { guarded, maker, offerKind, fetchedAt };
 }
 
-const isSignedZone = (guarded: GuardedOfferAccept) => guarded.bidOrder.zone === SIGNED_ZONE_ADDRESS;
+const throughSignedZone = (guarded: GuardedOfferAccept) => isSignedZone(guarded.bidOrder.zone);
 
 export async function previewAcceptOffer(ctx: Ctx, input: { chainId: number; bidId: string; tokenId: string; allowNoFloor?: boolean }): Promise<CardPreview<AcceptPlan>> {
   const chainId = chainOf(input.chainId);
@@ -94,7 +95,7 @@ export async function previewAcceptOffer(ctx: Ctx, input: { chainId: number; bid
     probeConduit(client, me(ctx), item),
     fetchFloor(ctx, chainId, guarded.contract),
   ]);
-  if (probe === 'blocked' && !isSignedZone(guarded)) throw new GuardError('This collection blocks transfers through the OpenSea conduit, so the offer cannot be accepted here.');
+  if (probe === 'blocked' && !throughSignedZone(guarded)) throw new GuardError('This collection blocks transfers through the OpenSea conduit, so the offer cannot be accepted here.');
   const floorNote = applyMinFloor(floor, guarded.amounts.sellerNetWei, ctx.config.minListFloorPct, chainId, 'Your payout from this offer', input.allowNoFloor === true);
   const royalty = await checkAcceptRoyalty(ctx, chainId, { contract: guarded.contract, consideration: guarded.bidOrder.consideration, offerWei: guarded.amounts.offerWei }, input.tokenId);
 
@@ -136,7 +137,7 @@ export async function previewAcceptOffer(ctx: Ctx, input: { chainId: number; bid
     card.row('Royalty', 'none', 2);
   }
   card.row('You receive', wrapped(sellerNetWei, chainId));
-  if (isSignedZone(guarded)) card.text('Through Yuga\'s signed zone (this collection requires it)', 2);
+  if (throughSignedZone(guarded)) card.text('Through Yuga\'s signed zone (this collection requires it)', 2);
   if (floor.warning) card.warn(floor.warning, 2);
   if (floorNote) card.warn(floorNote, 2);
   if (plan.belowFloorWei > 0n) card.text(belowFloorLabel(floor.wei, plan.belowFloorWei, chainId), 2);
@@ -147,7 +148,7 @@ export async function previewAcceptOffer(ctx: Ctx, input: { chainId: number; bid
   const note = [
     `Accepting ${offerKind} offer ${input.bidId} from ${maker}: sell ${guarded.contract} #${input.tokenId}.`,
     royalty.recipient ? `Royalty ${wrapped(royalty.wei, chainId)} to ${royalty.recipient}, ${royaltySourceLabel(royalty.source)}.` : 'No royalty.',
-    `One transaction to Seaport ${SEAPORT_ADDRESS}${isSignedZone(guarded) ? `, through Yuga's signed zone ${SIGNED_ZONE_ADDRESS} with a permission made out to this wallet` : ''}.`,
+    `One transaction to Seaport ${SEAPORT_ADDRESS}${throughSignedZone(guarded) ? `, through Yuga's signed zone ${guarded.bidOrder.zone} with a permission made out to this wallet` : ''}.`,
   ];
   return { text: card.render(), plan, note };
 }
@@ -180,7 +181,7 @@ export async function executeAcceptOffer(ctx: Ctx, plan: AcceptPlan, commit: () 
     if (!approved) {
       const approval = await txStep(log, `Approve the OpenSea conduit on ${guarded.contract}`, () => sendGuardedTx(ctx.chains, ctx.account, { chainId, to: guarded.contract, data: setApprovalData(), value: 0n }, nftContracts));
       log.push(`Approved the OpenSea conduit on ${guarded.contract} (tx ${approval.hash}).`);
-      if (!isSignedZone(guarded) && await probeConduit(client, me(ctx), item) === 'blocked') throw new GuardError('This collection blocks transfers through the OpenSea conduit; the offer was not accepted.');
+      if (!throughSignedZone(guarded) && await probeConduit(client, me(ctx), item) === 'blocked') throw new GuardError('This collection blocks transfers through the OpenSea conduit; the offer was not accepted.');
     }
     if (isOpenSeaAcceptStale(accept.fetchedAt, accept.guarded, ctx.now())) accept = await confirmAccept(ctx, plan);
     const data = encodeOfferAccept(accept.guarded);

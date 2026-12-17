@@ -2,7 +2,8 @@ import { randomBytes as nodeRandomBytes } from 'node:crypto';
 
 import type { Address, Hex } from 'viem';
 
-import { OPENSEA_CONDUIT_KEY, SIGNED_ZONE_ADDRESS, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
+import { OPENSEA_CONDUIT_KEY, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
+import { zoneHeader } from './zone.js';
 
 export const SEAPORT_ITEM_TYPE = { NATIVE: 0, ERC20: 1, ERC721: 2, ERC1155: 3, ERC721_WITH_CRITERIA: 4 } as const;
 export const SEAPORT_ORDER_TYPE = { FULL_OPEN: 0, PARTIAL_OPEN: 1, FULL_RESTRICTED: 2, PARTIAL_RESTRICTED: 3 } as const;
@@ -241,6 +242,8 @@ export interface BuildListingOrderInput {
   nowSeconds?: number;
   salt?: bigint;
   signedZone?: boolean;
+  /** The zone signer to pin: set, the order goes through the second signed zone. */
+  zoneHash?: string;
 }
 
 function assertDuration(durationSeconds: number, what: string): void {
@@ -274,10 +277,11 @@ export function buildListingOrder(input: BuildListingOrderInput): OrderComponent
 
   const now = input.nowSeconds ?? Math.floor(Date.now() / 1000);
   const startTime = BigInt(now - LISTING_START_SKEW_SECONDS);
+  const header = zoneHeader(input);
 
   return {
     offerer,
-    zone: input.signedZone ? SIGNED_ZONE_ADDRESS : ZERO_ADDRESS,
+    zone: header.zone,
     offer: [{
       itemType: input.isErc1155 ? SEAPORT_ITEM_TYPE.ERC1155 : SEAPORT_ITEM_TYPE.ERC721,
       token: input.token.toLowerCase() as Address,
@@ -291,7 +295,7 @@ export function buildListingOrder(input: BuildListingOrderInput): OrderComponent
       : (input.isErc1155 ? SEAPORT_ORDER_TYPE.PARTIAL_OPEN : SEAPORT_ORDER_TYPE.FULL_OPEN),
     startTime,
     endTime: startTime + BigInt(input.durationSeconds),
-    zoneHash: ZERO_BYTES32,
+    zoneHash: header.zoneHash,
     salt: input.salt ?? generateSeaportSalt(),
     conduitKey: OPENSEA_CONDUIT_KEY,
     counter: input.counter,
@@ -400,6 +404,8 @@ export interface BuildOfferOrderInput {
   nowSeconds?: number;
   salt?: bigint;
   signedZone?: boolean;
+  /** The zone signer to pin: set, the order goes through the second signed zone. */
+  zoneHash?: string;
 }
 
 /** Bidder order: one ERC-20 offer item, conduitKey 0 (the allowance goes to Seaport itself); zone 0 FULL_OPEN, or the signed zone FULL_RESTRICTED. */
@@ -419,10 +425,11 @@ export function buildOfferOrder(input: BuildOfferOrderInput): OrderComponents {
 
   const now = input.nowSeconds ?? Math.floor(Date.now() / 1000);
   const startTime = BigInt(now - LISTING_START_SKEW_SECONDS);
+  const header = zoneHeader(input);
 
   return {
     offerer,
-    zone: input.signedZone ? SIGNED_ZONE_ADDRESS : ZERO_ADDRESS,
+    zone: header.zone,
     offer: [{
       itemType: SEAPORT_ITEM_TYPE.ERC20,
       token: input.currency.toLowerCase() as Address,
@@ -443,7 +450,7 @@ export function buildOfferOrder(input: BuildOfferOrderInput): OrderComponents {
     orderType: input.signedZone ? SEAPORT_ORDER_TYPE.FULL_RESTRICTED : SEAPORT_ORDER_TYPE.FULL_OPEN,
     startTime,
     endTime: startTime + BigInt(input.durationSeconds),
-    zoneHash: ZERO_BYTES32,
+    zoneHash: header.zoneHash,
     salt: input.salt ?? generateSeaportSalt(),
     conduitKey: ZERO_BYTES32,
     counter: input.counter,

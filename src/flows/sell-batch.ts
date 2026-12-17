@@ -2,7 +2,7 @@ import type { Address } from 'viem';
 
 import { cleanTokenId, cleanWord, sanitizeServerText } from '../api.js';
 import { sendGuardedTx } from '../chain.js';
-import { SEAPORT_ADDRESS, SIGNED_ZONE_ADDRESS, type SupportedChainId } from '../constants.js';
+import { SEAPORT_ADDRESS, type SupportedChainId } from '../constants.js';
 import { wrapped } from '../format.js';
 import { Card, percentLabel, shortHex, type CardPreview } from '../format-card.js';
 import { offersFulfilled, revertMessage } from '../seaport/fulfill.js';
@@ -20,6 +20,7 @@ import {
   type SellBatchBook,
   type SellBatchData,
 } from '../seaport/sell-batch.js';
+import { isSignedZone } from '../seaport/zone.js';
 import { checkAcceptRoyalty, royaltyLeg } from './accept.js';
 import { ADDRESS_RE, assertCollectionAllowed, assertHolds, chainOf, GuardError, me, probeConduit, readIsErc1155, setApprovalData, TOKEN_ID_RE, type Ctx } from './common.js';
 import { applyMinFloor, belowFloor, belowFloorLabel, fetchFloor } from './references.js';
@@ -104,7 +105,7 @@ function plural(count: number): string {
 
 /** Only fills authorized by Yuga's signed zone get past a validator that blocks the bare conduit. */
 function allSignedZone(guarded: Pick<GuardedSellBatch, 'fills'>): boolean {
-  return guarded.fills.every(fill => fill.book === 'oswiki' && fill.order.parameters.zone === SIGNED_ZONE_ADDRESS);
+  return guarded.fills.every(fill => fill.book === 'oswiki' && isSignedZone(fill.order.parameters.zone));
 }
 
 async function simulate(ctx: Ctx, chainId: SupportedChainId, guarded: GuardedSellBatch): Promise<void> {

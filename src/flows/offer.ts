@@ -3,7 +3,7 @@ import { encodeFunctionData, type Address } from 'viem';
 import { WRAPPED_NATIVE_ABI } from '../abi.js';
 import { ApiError } from '../api.js';
 import { sendGuardedTx } from '../chain.js';
-import { getOswikiFeeRecipient, NATIVE_SYMBOL, SEAPORT_ADDRESS, SIGNED_ZONE_ADDRESS, WRAPPED_NATIVE, WRAPPED_SYMBOL, ZERO_ADDRESS, ZERO_BYTES32, type SupportedChainId } from '../constants.js';
+import { getOswikiFeeRecipient, NATIVE_SYMBOL, SEAPORT_ADDRESS, WRAPPED_NATIVE, WRAPPED_SYMBOL, ZERO_BYTES32, type SupportedChainId } from '../constants.js';
 import { native, parsePositiveAmount, wrapped } from '../format.js';
 import { bpsLabel, Card, inDays, percentLabel, shortHex, type CardPreview } from '../format-card.js';
 import {
@@ -16,6 +16,7 @@ import {
 import { REQUIRED_FEE_BPS } from '../seaport/listing.js';
 import { buildOfferOrder, serializeOrderComponents, type OfferKind, type OrderComponents } from '../seaport/order.js';
 import { signSeaportBulkOrders, signSeaportOrder, type SignedSeaportOrder } from '../seaport/sign.js';
+import { zoneHeader } from '../seaport/zone.js';
 import { ADDRESS_RE, assertBuyingEnabled, assertCollectionAllowed, assertMaxBuy, chainOf, GuardError, me, readIsErc1155, RejectedOrderError, rejectedOrdersText, TOKEN_ID_RE, unacceptedIndexes, type Ctx } from './common.js';
 import { afterSends, txStep } from './tx-steps.js';
 
@@ -42,19 +43,21 @@ export interface OfferPlan {
   requiredAllowanceWei: bigint;
   /** The collection takes offers only through Yuga's signed zone. */
   signedZone: boolean;
+  zoneHash?: string;
   orders: OrderComponents[];
 }
 
 const DEFAULT_OFFER_DAYS = 7;
 
 /** Last check before an offer is signed: WETH/WAPE to Seaport only (conduit 0), zone 0 FULL_OPEN or the signed zone FULL_RESTRICTED, fixed amount. */
-function assertOwnOffer(order: OrderComponents, plan: Pick<OfferPlan, 'chainId' | 'wallet' | 'contract' | 'amountWei' | 'signedZone'>): void {
+function assertOwnOffer(order: OrderComponents, plan: Pick<OfferPlan, 'chainId' | 'wallet' | 'contract' | 'amountWei' | 'signedZone' | 'zoneHash'>): void {
   const currency = WRAPPED_NATIVE[plan.chainId];
   const fail = (reason: string): never => {
     throw new OfferRequirementsError(reason);
   };
   if (order.offerer !== plan.wallet) fail('offerer is not this wallet');
-  if (order.zone !== (plan.signedZone ? SIGNED_ZONE_ADDRESS : ZERO_ADDRESS) || order.zoneHash !== ZERO_BYTES32 || order.conduitKey !== ZERO_BYTES32 || order.orderType !== (plan.signedZone ? 2 : 0)) fail('unexpected order type');
+  const header = zoneHeader(plan);
+  if (order.zone !== header.zone || order.zoneHash !== header.zoneHash || order.conduitKey !== ZERO_BYTES32 || order.orderType !== (plan.signedZone ? 2 : 0)) fail('unexpected order type');
   if (order.offer.length !== 1 || order.offer[0]!.token !== currency || order.offer[0]!.startAmount !== plan.amountWei || order.offer[0]!.endAmount !== plan.amountWei) fail('offer must be the exact wrapped amount');
   if (order.consideration[0]?.token !== plan.contract || order.consideration[0]?.recipient !== plan.wallet) fail('the NFT must come to this wallet');
   const fee = order.consideration[1];
@@ -141,8 +144,9 @@ export async function previewOffer(ctx: Ctx, input: OfferInput): Promise<CardPre
     durationSeconds: seconds,
     nowSeconds: Math.floor(ctx.now() / 1000),
     signedZone: requirement.signedZone,
+    zoneHash: requirement.zoneHash,
   }));
-  const plan: OfferPlan = { kind: 'offer', chainId, wallet: offerer, offerKind, contract, tokenId, amountWei, quantity, counter: funding.counter, wrapWei, requiredAllowanceWei, signedZone: requirement.signedZone, orders };
+  const plan: OfferPlan = { kind: 'offer', chainId, wallet: offerer, offerKind, contract, tokenId, amountWei, quantity, counter: funding.counter, wrapWei, requiredAllowanceWei, signedZone: requirement.signedZone, zoneHash: requirement.zoneHash, orders };
   for (const order of orders) assertOwnOffer(order, plan);
 
   const name = collectionName || shortHex(contract);
@@ -167,7 +171,7 @@ export async function previewOffer(ctx: Ctx, input: OfferInput): Promise<CardPre
     .text(`Signing is free; ${offerKind === 'item' ? 'the owner' : 'any holder'} can accept until it expires or you cancel it.`)
     .details([`Seaport ${shortHex(SEAPORT_ADDRESS)}`, `counter ${funding.counter}`, `${WRAPPED_SYMBOL[chainId]} ${shortHex(WRAPPED_NATIVE[chainId]!)}`, `collection ${shortHex(contract)}`]);
   const note = [
-    `${offerKind === 'item' ? `Item offer on ${contract} #${tokenId}` : `${quantity} collection offer${quantity === 1 ? '' : 's'} on ${contract} (any token)`}${plan.signedZone ? `, through Yuga's signed zone ${SIGNED_ZONE_ADDRESS} (order type 2)` : ''}.`,
+    `${offerKind === 'item' ? `Item offer on ${contract} #${tokenId}` : `${quantity} collection offer${quantity === 1 ? '' : 's'} on ${contract} (any token)`}${plan.signedZone ? `, through Yuga's signed zone ${orders[0]!.zone} (order type 2)` : ''}.`,
     approve ? `Approves exactly ${wrapped(requiredAllowanceWei, chainId)} to Seaport ${SEAPORT_ADDRESS}.` : '',
   ].filter(Boolean);
   return { text: card.render(), plan, note };

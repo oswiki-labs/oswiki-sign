@@ -1,8 +1,9 @@
 import { parseEventLogs, type Address, type Hex, type Log } from 'viem';
 
 import { CONDUIT_RESTRICTION_ERRORS, SEAPORT_ERROR_SELECTORS, SEAPORT_EVENTS_ABI, type SeaportAdvancedOrder } from '../abi.js';
-import { SEAPORT_ADDRESS, SIGNED_ZONE_ADDRESS, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
+import { SEAPORT_ADDRESS, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
 import { parseOrderParameters } from './order.js';
+import { isSignedZone, isZoneHashFor } from './zone.js';
 
 export class OswikiOrderGuardError extends Error {
   constructor(reason: string) {
@@ -85,8 +86,8 @@ export function assertOswikiSeaportOrder(data: BuyData, expected: OswikiOrderExp
   const advanced = readAdvancedOrder(data.orderData, fail);
   const params = advanced.parameters;
 
-  const signedZone = params.zone === SIGNED_ZONE_ADDRESS;
-  if ((!signedZone && params.zone !== ZERO_ADDRESS) || params.zoneHash !== ZERO_BYTES32) fail('zone must be 0 or the signed zone');
+  const signedZone = isSignedZone(params.zone);
+  if ((!signedZone && params.zone !== ZERO_ADDRESS) || !isZoneHashFor(params.zone, params.zoneHash)) fail('zone must be 0 or the signed zone');
   if (!signedZone && params.orderType !== 0 && params.orderType !== 1) fail('orderType must be FULL_OPEN or PARTIAL_OPEN');
   if (signedZone && params.orderType !== 2 && params.orderType !== 3) fail('orderType must be FULL_RESTRICTED or PARTIAL_RESTRICTED');
   if (params.offer.length !== 1) fail('exactly one offer item required');
