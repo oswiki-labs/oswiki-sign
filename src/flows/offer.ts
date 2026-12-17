@@ -16,7 +16,7 @@ import {
 import { REQUIRED_FEE_BPS } from '../seaport/listing.js';
 import { buildOfferOrder, serializeOrderComponents, type OfferKind, type OrderComponents } from '../seaport/order.js';
 import { signSeaportBulkOrders, signSeaportOrder, type SignedSeaportOrder } from '../seaport/sign.js';
-import { zoneHeader } from '../seaport/zone.js';
+import { zoneHeader, zoneLabel } from '../seaport/zone.js';
 import { ADDRESS_RE, assertBuyingEnabled, assertCollectionAllowed, assertMaxBuy, chainOf, GuardError, me, readIsErc1155, RejectedOrderError, rejectedOrdersText, TOKEN_ID_RE, unacceptedIndexes, type Ctx } from './common.js';
 import { afterSends, txStep } from './tx-steps.js';
 
@@ -171,7 +171,7 @@ export async function previewOffer(ctx: Ctx, input: OfferInput): Promise<CardPre
     .text(`Signing is free; ${offerKind === 'item' ? 'the owner' : 'any holder'} can accept until it expires or you cancel it.`)
     .details([`Seaport ${shortHex(SEAPORT_ADDRESS)}`, `counter ${funding.counter}`, `${WRAPPED_SYMBOL[chainId]} ${shortHex(WRAPPED_NATIVE[chainId]!)}`, `collection ${shortHex(contract)}`]);
   const note = [
-    `${offerKind === 'item' ? `Item offer on ${contract} #${tokenId}` : `${quantity} collection offer${quantity === 1 ? '' : 's'} on ${contract} (any token)`}${plan.signedZone ? `, through Yuga's signed zone ${orders[0]!.zone} (order type 2)` : ''}.`,
+    `${offerKind === 'item' ? `Item offer on ${contract} #${tokenId}` : `${quantity} collection offer${quantity === 1 ? '' : 's'} on ${contract} (any token)`}${plan.signedZone ? `, ${zoneLabel(orders[0]!)}` : ''}.`,
     approve ? `Approves exactly ${wrapped(requiredAllowanceWei, chainId)} to Seaport ${SEAPORT_ADDRESS}.` : '',
   ].filter(Boolean);
   return { text: card.render(), plan, note };

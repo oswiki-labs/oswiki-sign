@@ -20,6 +20,12 @@ export function zoneHeader(input: { signedZone?: boolean; zoneHash?: string }): 
   return { zone: SIGNED_ZONE_V2_ADDRESS, zoneHash: input.zoneHash.toLowerCase() as Hex };
 }
 
+/** How a preview names the zone of an order: its address, the order type and the signer it pins. */
+export function zoneLabel(order: { zone: string; zoneHash: string; orderType: number }): string {
+  const signer = order.zone === SIGNED_ZONE_V2_ADDRESS ? `, only with permissions of the zone signer 0x${order.zoneHash.slice(-40)}` : '';
+  return `through Yuga's signed zone ${order.zone} (order type ${order.orderType}${signer})`;
+}
+
 /** A requirement row names the first zone without a zoneHash, or V2 with the signer its orders pin. */
 export function assertZoneRow(row: { zone?: string; zoneHash?: string }, fail: (reason: string) => never): void {
   if (!isSignedZone(row.zone)) fail('unexpected zone');

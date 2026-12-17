@@ -102,7 +102,7 @@ describe('signed zone V2: listings', () => {
 
     const preview = await h.call('preview_listing', { chainId: 1, items: [{ contract: COLLECTION, tokenId: '7', price: '1' }] });
     expect(preview.isError).toBe(false);
-    expect(preview.text).toContain(`signed zone ${SIGNED_ZONE_V2_ADDRESS}`);
+    expect(preview.text).toContain(`signed zone ${SIGNED_ZONE_V2_ADDRESS} (order type 2, only with permissions of the zone signer ${zoneVectors.signer})`);
     expect((await h.call('execute', { confirmId: confirmIdOf(preview.text) })).isError).toBe(false);
     const { seaport } = h.api.requests.find(request => request.path === '/v1/orders/asks')!.body as { seaport: { parameters: Record<string, unknown>; orderHash: Hex } };
     const order = pickOrderComponents(seaport.parameters);

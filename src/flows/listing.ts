@@ -26,7 +26,7 @@ import {
 import { applyOpenSeaMarkup, assertOpenSeaTwin, assertTwinCreatorFees, buildOpenSeaOrder, OpenSeaTwinError, usableOpenSeaTerms, type TwinRoyalty } from '../seaport/opensea.js';
 import { buildListingOrder, computeSeaportAmounts, SEAPORT_ITEM_TYPE, SEAPORT_ORDER_TYPE, serializeOrderComponents, type OrderComponents } from '../seaport/order.js';
 import { signSeaportBulkOrders, signSeaportOrder, type SignedSeaportOrder } from '../seaport/sign.js';
-import { zoneHeader } from '../seaport/zone.js';
+import { zoneHeader, zoneLabel } from '../seaport/zone.js';
 import {
   ADDRESS_RE,
   assertCollectionAllowed,
@@ -259,7 +259,7 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
     const below = belowFloor(refs.floor.wei, item.unitPriceWei) * item.quantity;
     belowFloorWei += below;
     if (below > 0n) card.text(belowFloorLabel(refs.floor.wei, below, chainId), 2);
-    aiNotes.push(`${item.contract} #${item.tokenId}: ${item.signedZone ? `through Yuga's signed zone ${order.zone} (order type ${order.orderType}), ` : ''}${royalty.recipient ? `royalty ${native(royalty.wei, chainId)} to ${royalty.recipient}, ${royaltySourceLabel(royalty.source)}` : 'no royalty'}.`);
+    aiNotes.push(`${item.contract} #${item.tokenId}: ${item.signedZone ? `${zoneLabel(order)}, ` : ''}${royalty.recipient ? `royalty ${native(royalty.wei, chainId)} to ${royalty.recipient}, ${royaltySourceLabel(royalty.source)}` : 'no royalty'}.`);
 
     let twin: OrderComponents | null = null;
     if (input.crossListOpenSea) {
