@@ -5,12 +5,12 @@ import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { ElicitRequestSchema, ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
-import { custom, encodeFunctionData, type Hex } from 'viem';
+import { custom, encodeFunctionData, type Hex, parseTransaction } from 'viem';
 import { mainnet } from 'viem/chains';
 import { describe, expect, it, vi } from 'vitest';
 
 import { encodeMatchAdvancedOrders, NFT_ABI, WRAPPED_NATIVE_ABI } from '../src/abi.js';
-import { assertAllowedTx, assertNoPendingTx, createChains, gasLimitCap, networkFee, PendingTxError, sendGuardedTx, TxRefusedError, type PendingTracker } from '../src/chain.js';
+import { assertAllowedTx, assertNoPendingTx, createChains, currentGasCap, gasLimitCap, networkFee, PendingTxError, sendGuardedTx, TxRefusedError, type PendingTracker } from '../src/chain.js';
 import { loadConfig } from '../src/config.js';
 import { OPENSEA_CONDUIT_ADDRESS, SEAPORT_ADDRESS, WRAPPED_NATIVE } from '../src/constants.js';
 import { hashOrderComponents } from '../src/seaport/sign.js';
@@ -616,6 +616,69 @@ describe('gas and fee caps (M1)', () => {
     const { state, wallet, chains } = chainsWith({}, 150_000n);
     await expect(sendGuardedTx(chains, wallet.account, approveTx, new Set())).rejects.toThrow(/gas estimate of 150000 is above the approve limit of 100000/);
     expect(state.sent).toHaveLength(0);
+  });
+
+  describe('on a chain that charges for new state (Glamsterdam)', () => {
+    const FRESH_SEND = 207_391n;
+    const FRIEND = '0x5555555555555555555555555555555555555555' as const;
+
+    /** The probe pays for a new account, the burn address does not; every other transaction needs `estimate`. */
+    function charging(estimate: bigint, options: { code?: Hex; probe?: 'fails' } = {}) {
+      const state = newChainState();
+      const base = makeTransport(1, state, () => []);
+      const probes: string[] = [];
+      const gasLimits: Array<bigint | undefined> = [];
+      const transport = custom({
+        async request(args: { method: string; params?: unknown }) {
+          if (args.method === 'eth_getCode') return options.code ?? '0x';
+          if (args.method === 'eth_call' && (args.params as [{ to: string }])[0].to.toLowerCase() === FRIEND) return '0x';
+          if (args.method === 'eth_sendRawTransaction') gasLimits.push(parseTransaction((args.params as [Hex])[0]).gas);
+          if (args.method !== 'eth_estimateGas') return base({ chain: mainnet }).request(args as never);
+          const tx = (args.params as [{ from: string; to: string }])[0];
+          if (!/^0x0{40}$/.test(tx.from)) return `0x${estimate.toString(16)}`;
+          probes.push(tx.to);
+          if (options.probe === 'fails') throw new Error('no answer');
+          return `0x${(tx.to.toLowerCase().endsWith('dead') ? 21_000n : FRESH_SEND).toString(16)}`;
+        },
+      });
+      const wallet = loadWallet({ OSWIKI_WALLET_KEY_FILE: testKeyFile() });
+      return { state, wallet, probes, gasLimits, chains: createChains(loadConfig({}), wallet.account, { transportFor: () => transport, pollingInterval: 5 }) };
+    }
+    const send = { chainId: 1 as const, to: FRIEND, data: '0x' as const, value: 1n };
+
+    it('sends a first approval and coins to a never used address, within the raised caps', async () => {
+      const approval = charging(129_159n);
+      await sendGuardedTx(approval.chains, approval.wallet.account, approveTx, new Set());
+      expect(approval.gasLimits).toEqual([(129_159n * 6n) / 5n]);
+
+      const coins = charging(FRESH_SEND);
+      await sendGuardedTx(coins.chains, coins.wallet.account, send, new Set(), { from: coins.wallet.account.address, to: FRIEND });
+      expect(coins.gasLimits).toEqual([21_000n + (183_600n * 11n) / 10n]);
+    });
+
+    it('still refuses what new state cannot explain, and more gas for a contract that receives coins', async () => {
+      const greedy = charging(500_000n);
+      await expect(sendGuardedTx(greedy.chains, greedy.wallet.account, approveTx, new Set())).rejects.toThrow(/gas estimate of 500000 is above the approve limit of 207712/);
+      const contract = charging(100_000n, { code: '0x6001' });
+      await expect(sendGuardedTx(contract.chains, contract.wallet.account, send, new Set(), { from: contract.wallet.account.address, to: FRIEND })).rejects.toThrow(/above the send limit of 21000/);
+      expect([...greedy.gasLimits, ...contract.gasLimits]).toHaveLength(0);
+    });
+
+    it('counts new state per order, shows the raised ceiling in the preview, and asks the chain once', async () => {
+      const { chains, probes } = charging(1n);
+      expect(await currentGasCap(chains, 1, { kind: 'cancel', orders: 3 })).toBe(180_000n + (3n * 97_920n * 11n) / 10n);
+      expect(await currentGasCap(chains, 1, { kind: 'unwrap', orders: 1 })).toBe(50_000n);
+      expect(await currentGasCap(chains, 1, { kind: 'send', orders: 1 }, true)).toBe(21_000n);
+      expect((await networkFee(chains, 1, [{ shape: { kind: 'wrap', orders: 1 } }])).maxWei).toBe((80_000n + 107_712n) * 200n * 10n ** 9n);
+      expect(probes).toHaveLength(2);
+    });
+
+    it('keeps the lower caps where the chain does not charge or does not answer', async () => {
+      const { chains } = chainsWith({}, 21_000n);
+      expect(await currentGasCap(chains, 1, { kind: 'send', orders: 1 })).toBe(21_000n);
+      const silent = charging(FRESH_SEND, { probe: 'fails' });
+      expect(await currentGasCap(silent.chains, 1, { kind: 'approve', orders: 1 })).toBe(100_000n);
+    });
   });
 
   it('refuses when the network fee is above OSWIKI_MAX_GWEI and sends capped fees otherwise', async () => {

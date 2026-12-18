@@ -2,7 +2,7 @@ import { encodeFunctionData, zeroAddress, type Address, type Hex, type PublicCli
 
 import { WRAPPED_NATIVE_ABI } from '../abi.js';
 import { sanitizeServerText } from '../api.js';
-import { gasLimitCap, MAX_GWEI_VARIABLE, networkFee, sendGuardedTx, UnconfirmedTxError, type NetworkFee, type SendTarget, type TxKind, type TxRequest } from '../chain.js';
+import { currentGasCap, MAX_GWEI_VARIABLE, networkFee, sendGuardedTx, UnconfirmedTxError, type NetworkFee, type SendTarget, type TxKind, type TxRequest } from '../chain.js';
 import type { Config } from '../config.js';
 import { APECHAIN_ID, MAINNET_ID, NATIVE_SYMBOL, OPENSEA_CONDUIT_ADDRESS, SEAPORT_ADDRESS, WRAPPED_NATIVE, WRAPPED_SYMBOL, type SupportedChainId } from '../constants.js';
 import { native, parsePositiveAmount, PriceInputError, wrapped } from '../format.js';
@@ -405,15 +405,16 @@ export async function previewTransfer(ctx: Ctx, input: TransferInput): Promise<{
   const client = ctx.chains.client(chainId);
   const txs = plannedTxs(plan);
   const estimates = await Promise.all(txs.map(planned => client.estimateGas({ account: plan.wallet, to: planned.tx.to, data: planned.tx.data, value: planned.tx.value }).catch(() => undefined)));
+  const caps = await Promise.all(txs.map(planned => currentGasCap(ctx.chains, chainId, { kind: planned.kind, orders: planned.orders }, facts.isContract)));
   txs.forEach((planned, i) => {
     const estimate = estimates[i];
-    const cap = gasLimitCap(chainId, { kind: planned.kind, orders: planned.orders });
+    const cap = caps[i]!;
     if (estimate !== undefined && estimate > cap) {
       const hint = planned.kind === 'send' ? ` A plain ${NATIVE_SYMBOL[chainId]} transfer to this recipient needs more gas than a normal wallet does (it is a contract); send ${WRAPPED_SYMBOL[chainId]} instead or ask the user for a regular wallet address.` : '';
       throw new GuardError(`Sending ${planned.label} needs ${estimate} gas, above the limit of ${cap} for this kind of transfer.${hint} Nothing was sent.`);
     }
   });
-  const fee = await networkFee(ctx.chains, chainId, txs.map((planned, i) => ({ shape: { kind: planned.kind, orders: planned.orders }, estimate: estimates[i] })));
+  const fee = await networkFee(ctx.chains, chainId, txs.map((planned, i) => ({ shape: { kind: planned.kind, orders: planned.orders }, estimate: estimates[i], toContract: facts.isContract })));
 
   const names = new Map(await Promise.all(groups.map(async group => [group.contract, await ctx.api.collection(chainId, group.contract).then(info => info.name || null, () => null)] as const)));
   const nftCount = groups.reduce((sum, group) => sum + group.items.length, 0);

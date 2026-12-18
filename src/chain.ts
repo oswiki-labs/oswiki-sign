@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import {
   BaseError,
   createPublicClient,
@@ -11,6 +12,7 @@ import {
   SocketClosedError,
   TimeoutError,
   WebSocketRequestError,
+  zeroAddress,
   type Address,
   type Chain,
   type Hex,
@@ -164,6 +166,52 @@ const MAX_PRIORITY_FEE: Record<SupportedChainId, bigint | null> = { [MAINNET_ID]
 export const MAX_GWEI_VARIABLE: Record<SupportedChainId, string> = { [MAINNET_ID]: 'OSWIKI_MAX_GWEI', [APECHAIN_ID]: 'OSWIKI_MAX_GWEI_APECHAIN' };
 export const PENDING_GRACE_MS = 30 * 60_000;
 export const RECEIPT_TIMEOUT_MS = 180_000;
+
+/**
+ * Glamsterdam (EIP-8037) charges new chain state on top of the work: 120 bytes for a new account, 64 for a new storage slot,
+ * 1,530 gas each. Counted is the new state a transaction of this kind can leave behind, per order where it has orders.
+ */
+const NEW_ACCOUNT_GAS = 183_600n;
+const NEW_SLOT_GAS = 97_920n;
+const NEW_STATE_GAS: Record<TxKind, bigint> = {
+  approve: NEW_SLOT_GAS,
+  setApprovalForAll: NEW_SLOT_GAS,
+  wrap: NEW_SLOT_GAS,
+  cancel: NEW_SLOT_GAS,
+  buy: 4n * NEW_SLOT_GAS,
+  accept: 4n * NEW_SLOT_GAS,
+  transfer721: 3n * NEW_SLOT_GAS,
+  transfer1155: NEW_SLOT_GAS,
+  transfer1155Batch: NEW_SLOT_GAS,
+  send: NEW_ACCOUNT_GAS,
+  erc20Transfer: NEW_SLOT_GAS,
+  unwrap: 0n,
+};
+const STATE_PRICING_RECHECK_MS = 10 * 60_000;
+const USED_ADDRESS: Address = '0x000000000000000000000000000000000000dEaD';
+const statePricing = new WeakMap<PublicClient, { charged: boolean; at: number }>();
+
+/** Whether the chain charges for new state, asked by what a first send to a never used address costs beside one to a used address. Unknown counts as no, so the lower caps hold. */
+async function chargesNewState(client: PublicClient): Promise<boolean> {
+  const known = statePricing.get(client);
+  if (known && (known.charged || Date.now() - known.at < STATE_PRICING_RECHECK_MS)) return known.charged;
+  try {
+    const unused: Address = `0x${randomBytes(20).toString('hex')}`;
+    const [first, later] = await Promise.all([unused, USED_ADDRESS].map(to => client.estimateGas({ account: zeroAddress, to, value: 1n })));
+    const charged = first! - later! > NEW_ACCOUNT_GAS / 2n;
+    statePricing.set(client, { charged, at: Date.now() });
+    return charged;
+  } catch {
+    return false;
+  }
+}
+
+/** The cap that holds on the chain right now: `gasLimitCap()`, plus the price of new state where the chain charges it. A contract that receives coins exists already and gets nothing on top. */
+export async function currentGasCap(chains: Chains, chainId: SupportedChainId, shape: TxShape, toContract = false): Promise<bigint> {
+  const cap = gasLimitCap(chainId, shape);
+  if ((toContract && shape.kind === 'send') || !(await chargesNewState(chains.client(chainId)))) return cap;
+  return cap + (NEW_STATE_GAS[shape.kind] * BigInt(Math.max(1, shape.orders)) * 11n) / 10n;
+}
 
 export function gasLimitCap(chainId: SupportedChainId, shape: TxShape): bigint {
   const override = GAS_CHAIN_OVERRIDE[chainId][shape.kind];
@@ -364,15 +412,16 @@ export interface NetworkFee {
 }
 
 /** Preview line for the transactions a plan may send: the current estimate and the ceiling the gas and fee caps allow. */
-export async function networkFee(chains: Chains, chainId: SupportedChainId, txs: Array<{ shape: TxShape; estimate?: bigint }>): Promise<NetworkFee> {
+export async function networkFee(chains: Chains, chainId: SupportedChainId, txs: Array<{ shape: TxShape; estimate?: bigint; toContract?: boolean }>): Promise<NetworkFee> {
   if (txs.length === 0) return { nowWei: 0n, maxWei: 0n, text: 'Network fee: none, nothing is sent on-chain.' };
   const cap = chains.maxFeePerGas(chainId);
-  const maxWei = txs.reduce((sum, tx) => sum + gasLimitCap(chainId, tx.shape), 0n) * cap;
+  const gasCaps = await Promise.all(txs.map(tx => currentGasCap(chains, chainId, tx.shape, tx.toContract)));
+  const maxWei = gasCaps.reduce((sum, gasCap) => sum + gasCap, 0n) * cap;
   const ceiling = `at most ${native(maxWei, chainId)} (gas limit caps x ${gwei(cap)}, ${MAX_GWEI_VARIABLE[chainId]})`;
   try {
     const fees = await chains.client(chainId).estimateFeesPerGas();
     const perGas = fees.maxFeePerGas ?? 0n;
-    const nowWei = txs.reduce((sum, tx) => sum + (tx.estimate ?? gasLimitCap(chainId, tx.shape)), 0n) * perGas;
+    const nowWei = txs.reduce((sum, tx, i) => sum + (tx.estimate ?? gasCaps[i]!), 0n) * perGas;
     const over = perGas > cap ? ` Gas is above ${MAX_GWEI_VARIABLE[chainId]} right now, so execute will refuse until it drops.` : '';
     return { nowWei, maxWei, text: `Network fee: about ${native(nowWei, chainId)} now, ${ceiling}.${over}` };
   } catch {
@@ -430,7 +479,11 @@ export async function sendGuardedTx(chains: Chains, account: PrivateKeyAccount, 
   } catch (err) {
     throw new Error(`Gas estimate failed: ${revertMessage(err)}. Nothing was sent.`);
   }
-  const gasCap = gasLimitCap(tx.chainId, shape);
+  let gasCap = gasLimitCap(tx.chainId, shape);
+  if (estimate > gasCap) {
+    const code = shape.kind === 'send' ? await client.getCode({ address: tx.to }).catch(() => '0xff' as Hex) : undefined;
+    gasCap = await currentGasCap(chains, tx.chainId, shape, code !== undefined && code !== '0x');
+  }
   if (estimate > gasCap) throw new TxRefusedError(`the gas estimate of ${estimate} is above the ${shape.kind} limit of ${gasCap}`);
   const padded = (estimate * 6n) / 5n;
   const gas = padded > gasCap ? gasCap : padded;
