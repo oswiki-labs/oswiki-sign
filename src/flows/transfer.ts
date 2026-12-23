@@ -11,7 +11,7 @@ import type { Charge, Limits } from '../state.js';
 import { ERC1155_TRANSFER_ABI, ERC721_SAFE_TRANSFER_ABI, WRAPPED_TRANSFER_ABI } from '../transfer-abi.js';
 import { ADDRESS_RE, chainOf, GuardError, hasValidChecksum, me, readIsErc1155, TOKEN_ID_RE, type Ctx } from './common.js';
 import { isConfusableName, looksLikeEnsName, resolveEnsVerified, reverseEnsName, type VerifiedEns } from './ens.js';
-import { assertSafeReceiver } from './payment-processor.js';
+import { assertSafeForWeth, assertSafeReceiver } from './payment-processor.js';
 
 export const MAX_TRANSFER_ITEMS = 50;
 
@@ -369,6 +369,7 @@ async function checkSendable(ctx: Ctx, plan: TransferPlan, recipientIsContract: 
   const owned = await ownershipProblems(client, plan.wallet, plan.groups);
   if (owned.length > 0) throw problemsError(owned);
   await assertSafeReceiver(client, plan.chainId, plan.recipient, plan.groups.map(group => group.contract), 'recipient');
+  if (plan.wrappedWei > 0n) await assertSafeForWeth(client, plan.chainId, plan.recipient, 'send');
   const [nativeBalance, wrappedBalance] = await Promise.all([
     client.getBalance({ address: plan.wallet }),
     plan.wrappedWei > 0n ? client.readContract({ address: WRAPPED_NATIVE[plan.chainId]!, abi: WRAPPED_NATIVE_ABI, functionName: 'balanceOf', args: [plan.wallet] }) : Promise.resolve(0n),

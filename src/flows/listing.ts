@@ -157,7 +157,7 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
     Promise.all(contracts.map(contract => readConduitApproval(client, contract, offerer))),
     ctx.api.orderParams(chainId).catch(() => null),
     Promise.all(contracts.map(contract => fetchCollectionReferences(ctx, chainId, contract, parsed.filter(item => item.contract === contract).map(item => item.tokenId)))),
-    ctx.api.signedListings(chainId, offerer).catch(() => null),
+    ctx.api.signedListings(chainId, offerer, true).catch(() => null),
   ]);
   const erc1155 = new Map(contracts.map((contract, i) => [contract, standards[i]!]));
   const refsBy = new Map<string, CollectionReferences>(contracts.map((contract, i) => [contract, references[i]!]));

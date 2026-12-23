@@ -165,6 +165,17 @@ describe('preview_listing + execute', () => {
       expect(sent).toEqual([SEAPORT_ADDRESS, COLLECTION]);
     });
 
+    it('is found behind the first hundred listings of the wallet', async () => {
+      const h = harness();
+      setupListing(h);
+      h.chain.approvals.add(COLLECTION);
+      const row = (n: number, tokenId: string, decimal: number) => ({ askId: `oswiki-0x${n.toString(16).padStart(64, '0')}`, contract: { address: COLLECTION }, tokenId, maker: TEST_ADDRESS, price: { amount: { decimal } } });
+      const pages: Record<string, unknown[]> = { 1: Array.from({ length: 100 }, (_, i) => row(i + 1, String(1000 + i), 5)), 2: [row(900, '7', 0.5)] };
+      h.api.routes.set('GET /v1/listings', (_body, url) => (url.searchParams.get('status') === 'active' && url.searchParams.get('marketplace') === null ? pages[url.searchParams.get('page') ?? '1'] : []));
+      const preview = await h.call('preview_listing', listArgs('2'));
+      expect(flat(preview.text)).toContain('your existing listing 0x0000…0384 of #7');
+    });
+
     it('costs no cancel once it has ended', async () => {
       const { card, sent } = await relist(-60);
       expect(card).not.toContain('First cancels');

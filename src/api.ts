@@ -36,6 +36,7 @@ const SYMBOL_RE = /^[A-Za-z]{2,6}$/;
 const WORD_RE = /^[a-z][a-z_-]{0,29}$/;
 const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 const UINT_RE = /^(0|[1-9][0-9]*)$/;
+const LISTINGS_PER_PAGE = 100;
 
 export function cleanAddress(value: unknown): string | null {
   return typeof value === 'string' && ADDRESS_RE.test(value) ? value.toLowerCase() : null;
@@ -311,17 +312,31 @@ export class ApiClient {
     return this.components(await this.request('GET', `/v1/orders/bids/${encodeURIComponent(bidId)}/components`, { chainId }));
   }
 
-  /** Filtered by maker locally too, in case the server ignores the filter. */
-  /** The maker's active listings plus the hidden OSWiki ones, which stay fillable on-chain until they are cancelled. */
-  async signedListings(chainId: number, maker: string): Promise<MarketOrder[]> {
-    const [active, inactive] = await Promise.all([this.makerListings(chainId, maker), this.makerListings(chainId, maker, { status: 'inactive', marketplace: 'oswiki' })]);
+  /** The maker's active listings plus the hidden OSWiki ones, which stay fillable on-chain until they are cancelled; the first 100 of each, or all of them, or an error. */
+  async signedListings(chainId: number, maker: string, all = false): Promise<MarketOrder[]> {
+    const load = async (filter: { status: string; marketplace?: string }): Promise<MarketOrder[]> => {
+      const found: MarketOrder[] = [];
+      for (let page = 1; page <= (all ? 20 : 1); page++) {
+        const { rows, full } = await this.listingsPage(chainId, maker, filter, page);
+        found.push(...rows);
+        if (!full || !all) return found;
+      }
+      throw new ApiError('Too many listings to go through.', null, null);
+    };
+    const [active, inactive] = await Promise.all([load({ status: 'active' }), load({ status: 'inactive', marketplace: 'oswiki' })]);
     const known = new Set(active.map(row => row.id));
     return [...active, ...inactive.filter(row => !known.has(row.id)).map(row => ({ ...row, hidden: true }))];
   }
 
-  async makerListings(chainId: number, maker: string, filter: { status: string; marketplace?: string } = { status: 'active' }): Promise<MarketOrder[]> {
-    const rows = await this.request('GET', '/v1/listings', { chainId, maker, per_page: 100, ...filter });
-    return (Array.isArray(rows) ? rows : []).map((row) => {
+  async makerListings(chainId: number, maker: string): Promise<MarketOrder[]> {
+    return (await this.listingsPage(chainId, maker, { status: 'active' }, 1)).rows;
+  }
+
+  /** Filtered by maker locally too, in case the server ignores the filter. */
+  private async listingsPage(chainId: number, maker: string, filter: { status: string; marketplace?: string }, page: number): Promise<{ rows: MarketOrder[]; full: boolean }> {
+    const answer = await this.request('GET', '/v1/listings', { chainId, maker, per_page: LISTINGS_PER_PAGE, ...filter, ...(page > 1 ? { page } : {}) });
+    const raw = Array.isArray(answer) ? answer : [];
+    const rows = raw.map((row) => {
       const r = asRecord(row) ?? {};
       return {
         id: cleanOrderId(r.askId) ?? '',
@@ -333,6 +348,7 @@ export class ApiClient {
         expiresAt: r.expiresAt,
       };
     }).filter(row => row.id !== '' && row.contract !== '' && row.maker === maker.toLowerCase());
+    return { rows, full: raw.length >= LISTINGS_PER_PAGE };
   }
 
   async makerBids(chainId: number, maker: string, page = 1): Promise<MarketOrder[]> {

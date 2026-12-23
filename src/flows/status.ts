@@ -157,9 +157,11 @@ export async function myListings(ctx: Ctx, input: { chainId?: number }): Promise
   const linesOf = (hidden: boolean) => rows.flatMap(({ chainId, rows: listings }) => listings.filter(row => !!row.hidden === hidden).map(row => `- [${CHAIN_NAME[chainId]}] ${row.id}: ${row.contract} #${row.tokenId ?? '?'} at ${row.price ?? '?'} ${NATIVE_SYMBOL[chainId]}`));
   const active = linesOf(false);
   const hidden = linesOf(true);
+  const cut = rows.some(({ rows: listings }) => [false, true].some(state => listings.filter(row => !!row.hidden === state).length >= 100));
   return [
     ...(active.length === 0 ? [`No active OSWiki listings for ${maker}.`] : [`Active OSWiki listings of ${maker}:`, ...active]),
     ...(hidden.length === 0 ? [] : ['Hidden listings, out of the book but still signed (they can sell again at their price until cancelled on-chain):', ...hidden]),
+    ...(cut ? ['Only the first 100 of each kind per chain are shown: there may be more.'] : []),
   ].join('\n');
 }
 

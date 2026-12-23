@@ -110,6 +110,11 @@ function ethCall(world: World, call: { to?: string; data?: Hex; value?: string }
   if (to === WETH) {
     const decoded = decodeFunctionData({ abi: WRAPPED_CALLS, data });
     if (decoded.functionName === 'balanceOf') return encodeFunctionResult({ abi: WRAPPED_NATIVE_ABI, functionName: 'balanceOf', result: world.wrappedBalance });
+    if (decoded.functionName === 'allowance') {
+      if (world.paymentProcessor instanceof Error) throw world.paymentProcessor;
+      const [owner, spender] = (decoded.args as readonly string[]).map(value => value.toLowerCase());
+      return encodeFunctionResult({ abi: WRAPPED_NATIVE_ABI, functionName: 'allowance', result: spender === PAYMENT_PROCESSOR_V2 && world.paymentProcessor.has(`${WETH}:${owner}`) ? 1n : 0n });
+    }
     const revert = world.revert({ to, fn: decoded.functionName, args: decoded.args ?? [] }, world);
     if (revert) throw new RevertError(revert);
     return decoded.functionName === 'transfer' ? encodeFunctionResult({ abi: WRAPPED_TRANSFER_ABI, functionName: 'transfer', result: true }) : '0x';
@@ -413,10 +418,23 @@ describe('a recipient that still approves Payment Processor', () => {
     expect(h.ctx.state.tradesToday()).toBe(0);
   });
 
-  it('does not concern this wallet\'s own approval, ApeChain, or a send of funds alone', async () => {
+  it.each([
+    ['lets it spend its WETH', new Set([`${WETH}:${FRIEND}`]), `Refused: the receiving wallet ${FRIEND} still lets Payment Processor spend its WETH.`],
+    ['cannot be checked', new Error('rpc down'), `Could not check whether the receiving wallet ${FRIEND} still lets the exploited Payment Processor spend its WETH, so no WETH was sent.`],
+  ])('gets no WETH, at the preview or right before sending, when it %s', async (_label, approvals, message) => {
     const h = setup();
-    h.world.paymentProcessor = new Set([`${NFT721}:${TEST_ADDRESS}`]);
-    await previewOk(h, { chainId: 1, to: FRIEND, items });
+    const confirmId = confirmIdOf(await previewOk(h, { chainId: 1, to: FRIEND, wrappedAmount: '1' }));
+    h.world.paymentProcessor = approvals;
+
+    expect(await h.call('preview_transfer', { chainId: 1, to: FRIEND, wrappedAmount: '1' })).toMatchObject({ isError: true, text: expect.stringContaining(message) });
+    expect(await h.call('execute', { confirmId })).toMatchObject({ isError: true, text: expect.stringContaining(message) });
+    expect(h.world.sent).toEqual([]);
+  });
+
+  it('does not concern this wallet\'s own approval, ApeChain, or a send of ETH alone', async () => {
+    const h = setup();
+    h.world.paymentProcessor = new Set([`${NFT721}:${TEST_ADDRESS}`, `${WETH}:${TEST_ADDRESS}`]);
+    await previewOk(h, { chainId: 1, to: FRIEND, items, wrappedAmount: '1' });
     h.world.paymentProcessor = new Error('must not be asked');
     await previewOk(h, { chainId: 33139, to: FRIEND, items });
     await previewOk(h, { chainId: 1, to: FRIEND, nativeAmount: '0.1' });

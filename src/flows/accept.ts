@@ -11,6 +11,7 @@ import { isOpenSeaAcceptStale } from '../seaport/opensea-offer.js';
 import { SEAPORT_ITEM_TYPE, type OfferKind, type SeaportConsiderationItem } from '../seaport/order.js';
 import { isSignedZone } from '../seaport/zone.js';
 import { ADDRESS_RE, assertCollectionAllowed, assertHolds, chainOf, GuardError, me, ORDER_ID_RE, probeConduit, setApprovalData, TOKEN_ID_RE, type Ctx } from './common.js';
+import { assertSafeForWeth } from './payment-processor.js';
 import { applyMinFloor, belowFloor, belowFloorLabel, fetchFloor } from './references.js';
 import { afterSends, txStep } from './tx-steps.js';
 
@@ -94,6 +95,7 @@ export async function previewAcceptOffer(ctx: Ctx, input: { chainId: number; bid
     readConduitApproval(client, guarded.contract, me(ctx)),
     probeConduit(client, me(ctx), item),
     fetchFloor(ctx, chainId, guarded.contract),
+    assertSafeForWeth(client, chainId, me(ctx), 'sale'),
   ]);
   if (probe === 'blocked' && !throughSignedZone(guarded)) throw new GuardError('This collection blocks transfers through the OpenSea conduit, so the offer cannot be accepted here.');
   const floorNote = applyMinFloor(floor, guarded.amounts.sellerNetWei, ctx.config.minListFloorPct, chainId, 'Your payout from this offer', input.allowNoFloor === true);
@@ -172,6 +174,7 @@ export async function executeAcceptOffer(ctx: Ctx, plan: AcceptPlan, commit: () 
   const client = ctx.chains.client(chainId);
   const item = { contract: guarded.contract, tokenId: plan.tokenId, isErc1155: plan.isErc1155, quantity: 1n };
   await assertHolds(client, me(ctx), item);
+  await assertSafeForWeth(client, chainId, me(ctx), 'sale');
   const approved = await readConduitApproval(client, guarded.contract, me(ctx));
   const nftContracts = new Set([guarded.contract]);
   const log: string[] = [];

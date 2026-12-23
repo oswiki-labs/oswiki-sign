@@ -23,6 +23,7 @@ import {
 import { isSignedZone } from '../seaport/zone.js';
 import { checkAcceptRoyalty, royaltyLeg } from './accept.js';
 import { ADDRESS_RE, assertCollectionAllowed, assertHolds, chainOf, GuardError, me, probeConduit, readIsErc1155, setApprovalData, TOKEN_ID_RE, type Ctx } from './common.js';
+import { assertSafeForWeth } from './payment-processor.js';
 import { applyMinFloor, belowFloor, belowFloorLabel, fetchFloor } from './references.js';
 import { afterSends, txStep } from './tx-steps.js';
 
@@ -137,6 +138,7 @@ export async function previewSellBatch(ctx: Ctx, input: { chainId: number; contr
     readConduitApproval(client, contract, wallet),
     probeConduit(client, wallet, { contract, tokenId: fills[0]!.tokenId.toString(), isErc1155: false, quantity: 1n }),
     fetchFloor(ctx, chainId, contract),
+    assertSafeForWeth(client, chainId, wallet, 'sale'),
   ]);
   if (probe === 'blocked' && !allSignedZone(guarded)) throw new GuardError('This collection blocks transfers through the OpenSea conduit, so its NFTs cannot be sold into offers here.');
 
@@ -259,6 +261,7 @@ export async function executeSellBatch(ctx: Ctx, plan: SellBatchPlan, commit: ()
 
   const client = ctx.chains.client(chainId);
   await Promise.all(plan.fills.map(fill => assertHolds(client, wallet, { contract, tokenId: fill.tokenId, isErc1155: false, quantity: 1n })));
+  await assertSafeForWeth(client, chainId, wallet, 'sale');
   const approved = await readConduitApproval(client, contract, wallet);
   const nftContracts = new Set([contract]);
   const count = plan.fills.length;
