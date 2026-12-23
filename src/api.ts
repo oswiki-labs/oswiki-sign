@@ -92,6 +92,8 @@ export interface MarketOrder {
   priceWei?: bigint | null;
   kind?: string;
   expiresAt?: unknown;
+  /** Out of the book, but still signed. */
+  hidden?: boolean;
 }
 
 export interface CrossListingResult {
@@ -310,8 +312,15 @@ export class ApiClient {
   }
 
   /** Filtered by maker locally too, in case the server ignores the filter. */
-  async makerListings(chainId: number, maker: string): Promise<MarketOrder[]> {
-    const rows = await this.request('GET', '/v1/listings', { chainId, maker, status: 'active', per_page: 100 });
+  /** The maker's active listings plus the hidden OSWiki ones, which stay fillable on-chain until they are cancelled. */
+  async signedListings(chainId: number, maker: string): Promise<MarketOrder[]> {
+    const [active, inactive] = await Promise.all([this.makerListings(chainId, maker), this.makerListings(chainId, maker, { status: 'inactive', marketplace: 'oswiki' })]);
+    const known = new Set(active.map(row => row.id));
+    return [...active, ...inactive.filter(row => !known.has(row.id)).map(row => ({ ...row, hidden: true }))];
+  }
+
+  async makerListings(chainId: number, maker: string, filter: { status: string; marketplace?: string } = { status: 'active' }): Promise<MarketOrder[]> {
+    const rows = await this.request('GET', '/v1/listings', { chainId, maker, per_page: 100, ...filter });
     return (Array.isArray(rows) ? rows : []).map((row) => {
       const r = asRecord(row) ?? {};
       return {

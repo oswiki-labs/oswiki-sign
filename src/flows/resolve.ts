@@ -572,7 +572,7 @@ export async function previewCancelAuto(ctx: Ctx, input: CancelAutoInput): Promi
   const collection = input.collection !== undefined ? await refs.resolve(input.collection) : null;
   const wallet = me(ctx);
   const [asks, bids] = await Promise.all([
-    wantListings ? ctx.api.makerListings(chainId, wallet) : Promise.resolve([]),
+    wantListings ? ctx.api.signedListings(chainId, wallet) : Promise.resolve([]),
     wantOffers ? ctx.api.allMakerBids(chainId, wallet) : Promise.resolve([]),
   ]);
   const inScope = (contract: string) => collection === null || contract === collection.address;

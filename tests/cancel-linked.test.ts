@@ -28,6 +28,7 @@ const bidId = `oswiki-${hashOrderComponents(offer)}`;
 const askId = `oswiki-${hashOrderComponents(listing)}`;
 /** Another live offer of the same wallet, which the API must not be able to pass off as the copy. */
 const otherOffer: OrderComponents = { ...offerCopy, consideration: [{ ...offerCopy.consideration[0]!, identifierOrCriteria: 4n }, offerCopy.consideration[1]!] };
+const endedCopy: OrderComponents = { ...offerCopy, endTime: BigInt(NOW_SECONDS - 60) };
 const copyHash = hashOrderComponents(offerCopy);
 const copy = (overrides: Record<string, unknown> = {}) => ({ orderHash: copyHash, status: 'posted', parameters: serializeOrderComponents(offerCopy), ...overrides });
 
@@ -76,6 +77,15 @@ describe('cancelling an offer with an OpenSea copy', () => {
     }
   });
 
+  it('cancels a copy whose post failed too: OpenSea may have taken it all the same', async () => {
+    const h = harness({ logsFor: () => cancelLogs([hashOrderComponents(offer), copyHash], TEST_ADDRESS) });
+    setup(h, copy({ status: 'failed' }));
+    const preview = await h.call('preview_cancel', { chainId: 1, bidIds: [bidId] });
+    expect(preview.text).toContain(`Also cancels 1 linked OpenSea order(s): opensea-${copyHash}.`);
+    await h.call('execute', { confirmId: confirmIdOf(preview.text) });
+    expect(cancelledOnChain(h)).toEqual([hashOrderComponents(offer), copyHash]);
+  });
+
   it('reports a copy the transaction did not cancel', async () => {
     const h = harness({ logsFor: () => cancelLogs([hashOrderComponents(offer)], TEST_ADDRESS) });
     setup(h, copy({ status: 'queued' }));
@@ -108,7 +118,11 @@ describe('cancelling an offer with an OpenSea copy', () => {
     }
   });
 
-  it.each([['none', null], ['failed', copy({ status: 'failed' })]])('needs no warning without a live copy (%s)', async (_name, opensea) => {
+  it.each([
+    ['none', null],
+    ['failed and ended', { orderHash: hashOrderComponents(endedCopy), status: 'failed', parameters: serializeOrderComponents(endedCopy) }],
+    ['failed without an order', copy({ status: 'failed', parameters: null })],
+  ])('needs no warning without a live copy (%s)', async (_name, opensea) => {
     const h = harness();
     setup(h, opensea);
     const preview = await h.call('preview_cancel', { chainId: 1, bidIds: [bidId] });

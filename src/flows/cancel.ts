@@ -50,11 +50,11 @@ export async function previewCancel(ctx: Ctx, input: { chainId: number; askIds?:
   const [asks, bids] = await Promise.all([
     Promise.all(askIds.map(async (id) => {
       const stored = await ctx.api.askComponents(chainId, id);
-      return prepareLinkedCancels(id, stored.components, stored.twin, offerer);
+      return prepareLinkedCancels(id, stored.components, stored.twin, offerer, ctx.now());
     })),
     Promise.all(bidIds.map(async (id) => {
       const stored = await ctx.api.bidComponents(chainId, id);
-      return prepareLinkedCancels(id, stored.components, stored.twin, offerer);
+      return prepareLinkedCancels(id, stored.components, stored.twin, offerer, ctx.now());
     })),
   ]);
   const targets = [...asks.flat(), ...bids.flat(), ...direct];

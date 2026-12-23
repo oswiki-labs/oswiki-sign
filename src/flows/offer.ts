@@ -18,6 +18,7 @@ import { buildOfferOrder, serializeOrderComponents, type OfferKind, type OrderCo
 import { signSeaportBulkOrders, signSeaportOrder, type SignedSeaportOrder } from '../seaport/sign.js';
 import { zoneHeader, zoneLabel } from '../seaport/zone.js';
 import { ADDRESS_RE, assertBuyingEnabled, assertCollectionAllowed, assertMaxBuy, chainOf, GuardError, me, readIsErc1155, RejectedOrderError, rejectedOrdersText, TOKEN_ID_RE, unacceptedIndexes, type Ctx } from './common.js';
+import { assertSafeToWrap } from './payment-processor.js';
 import { afterSends, txStep } from './tx-steps.js';
 
 export interface OfferInput {
@@ -125,6 +126,7 @@ export async function previewOffer(ctx: Ctx, input: OfferInput): Promise<CardPre
   if (wrapWei > 0n && funding.nativeBalance < wrapWei) {
     throw new GuardError(`Not enough ${NATIVE_SYMBOL[chainId]} to wrap: the offer needs ${wrapped(total, chainId)}, the wallet has ${wrapped(funding.wrappedBalance, chainId)} and ${native(funding.nativeBalance, chainId)}.`);
   }
+  if (wrapWei > 0n) await assertSafeToWrap(client, chainId, offerer);
   const requiredAllowanceWei = boundedAllowance({ openOffersWei: openOffers, currentAllowance: funding.allowance, wrappedBalance: funding.wrappedBalance, totalWei: total });
   const approve = funding.allowance < requiredAllowanceWei;
 
@@ -190,6 +192,7 @@ export async function executeOffer(ctx: Ctx, plan: OfferPlan, commit: () => void
   const shortfall = funding.wrappedBalance < total ? total - funding.wrappedBalance : 0n;
   if (shortfall > plan.wrapWei) throw new GuardError('Your wrapped balance dropped since the preview. Run the preview again.');
   if (shortfall > 0n && funding.nativeBalance < shortfall) throw new GuardError(`Not enough ${NATIVE_SYMBOL[chainId]} to wrap.`);
+  if (shortfall > 0n) await assertSafeToWrap(ctx.chains.client(chainId), chainId, plan.wallet);
 
   const currency = WRAPPED_NATIVE[chainId]!;
   const log: string[] = [];

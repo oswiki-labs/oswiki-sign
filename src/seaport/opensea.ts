@@ -256,9 +256,13 @@ export interface LinkedOpenSeaOrder {
   status?: unknown;
 }
 
-/** Anything but a copy the API says never got there counts as live, so a state we do not know is never passed over. */
-export function isLiveTwin(twin: LinkedOpenSeaOrder | null | undefined): twin is LinkedOpenSeaOrder {
-  return !!twin && twin.status !== 'failed';
+/**
+ * A copy in a state we do not know counts as live and is never passed over. `failed` is only the answer the API got from
+ * OpenSea, which may have taken the order all the same: a failed copy that carries an order counts until that order ends.
+ */
+export function isLiveTwin(twin: LinkedOpenSeaOrder | null | undefined, nowMs: number): twin is LinkedOpenSeaOrder {
+  if (!twin || twin.status !== 'failed') return !!twin;
+  return Number((twin.parameters as { endTime?: unknown } | null | undefined)?.endTime) * 1000 > nowMs;
 }
 
 /** A copy sells or bids on exactly what its OSWiki order does; the API naming another order of this wallet is not one. */
@@ -273,8 +277,8 @@ function mirrorsOrder(copy: OrderComponents, order: OrderComponents): boolean {
 }
 
 /** The linked OpenSea order to cancel with its OSWiki order, or null when there is none or it doesn't check out. */
-export function crossListingComponents(twin: LinkedOpenSeaOrder | null | undefined, order: OrderComponents): { orderHash: Hex; components: OrderComponents } | null {
-  if (!isLiveTwin(twin)) return null;
+export function crossListingComponents(twin: LinkedOpenSeaOrder | null | undefined, order: OrderComponents, nowMs: number): { orderHash: Hex; components: OrderComponents } | null {
+  if (!isLiveTwin(twin, nowMs)) return null;
   try {
     const components = pickOrderComponents(twin.parameters as Record<string, unknown>);
     if (components.offerer !== order.offerer || !mirrorsOrder(components, order)) return null;

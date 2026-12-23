@@ -28,11 +28,11 @@ export function prepareSeaportCancel(id: string, orderData: Record<string, unkno
 }
 
 /** An OSWiki listing or offer plus its linked OpenSea order, which must not outlive it. */
-export function prepareLinkedCancels(id: string, orderData: Record<string, unknown> | null | undefined, twin: LinkedOpenSeaOrder | null | undefined, offerer: string): SeaportCancelTarget[] {
+export function prepareLinkedCancels(id: string, orderData: Record<string, unknown> | null | undefined, twin: LinkedOpenSeaOrder | null | undefined, offerer: string, nowMs: number): SeaportCancelTarget[] {
   const target = prepareSeaportCancel(id, orderData, offerer);
-  const linked = crossListingComponents(twin, target.components);
+  const linked = crossListingComponents(twin, target.components, nowMs);
   if (linked) return [target, { id: `opensea-${linked.orderHash}`, orderHash: linked.orderHash, components: linked.components, twinOf: id }];
-  return [isLiveTwin(twin) ? { ...target, twinUnresolved: true } : target];
+  return [isLiveTwin(twin, nowMs) ? { ...target, twinUnresolved: true } : target];
 }
 
 /** Said wherever a cancel leaves an OpenSea copy behind. */

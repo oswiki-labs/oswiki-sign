@@ -157,7 +157,7 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
     Promise.all(contracts.map(contract => readConduitApproval(client, contract, offerer))),
     ctx.api.orderParams(chainId).catch(() => null),
     Promise.all(contracts.map(contract => fetchCollectionReferences(ctx, chainId, contract, parsed.filter(item => item.contract === contract).map(item => item.tokenId)))),
-    ctx.api.makerListings(chainId, offerer).catch(() => null),
+    ctx.api.signedListings(chainId, offerer).catch(() => null),
   ]);
   const erc1155 = new Map(contracts.map((contract, i) => [contract, standards[i]!]));
   const refsBy = new Map<string, CollectionReferences>(contracts.map((contract, i) => [contract, references[i]!]));
@@ -286,14 +286,19 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
   if (myListings === null && items.some(item => !item.isErc1155)) {
     notes.push('Could not load your existing listings: a cheaper older listing of the same token would stay fillable. Check them with my_listings.');
   }
-  for (const item of items.filter(entry => !entry.isErc1155)) {
+  for (const [index, item] of items.entries()) {
+    if (item.isErc1155) continue;
+    const totalWei = item.unitPriceWei * item.quantity;
+    // An old OpenSea copy is measured against the new one, without one against the OSWiki price.
+    const newCopy = twins[index];
+    const openSeaWei = newCopy ? orderTotal(newCopy) : totalWei;
     const mine = (myListings ?? []).filter(listing => listing.contract === item.contract && listing.tokenId === item.tokenId);
     const name = nameOf(item.contract);
     for (const listing of mine) {
       let targets: SeaportCancelTarget[];
       try {
         const stored = await ctx.api.askComponents(chainId, listing.id);
-        targets = prepareLinkedCancels(listing.id, stored.components, stored.twin, offerer);
+        targets = prepareLinkedCancels(listing.id, stored.components, stored.twin, offerer, ctx.now());
       } catch {
         notes.push(`Could not verify your existing listing ${shortHex(listing.id)} of #${item.tokenId}, so it is NOT cancelled; if it is cheaper it stays fillable. Check it with my_listings.`);
         continue;
@@ -304,15 +309,20 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
         notes.push(`Your listing ${shortHex(listing.id)} is not for ${name} #${item.tokenId} on-chain, so it is NOT cancelled.`);
         continue;
       }
+      if (Number(main.components.endTime) * 1000 <= ctx.now()) continue;
       const existingTotal = orderTotal(main.components);
-      if (existingTotal >= item.unitPriceWei * item.quantity) continue;
+      const copyIsCheaper = verified.slice(1).some(copy => orderTotal(copy.components) < openSeaWei);
+      if (existingTotal >= totalWei && !copyIsCheaper) {
+        if (main.twinUnresolved) notes.push(`Could not verify the OpenSea copy of your listing ${shortHex(listing.id)} of #${item.tokenId}, so it is NOT cancelled; if it is cheaper, ${COPY_STAYS_LIVE}`);
+        continue;
+      }
       cancels.push(...verified);
       if (main.twinUnresolved) {
         notes.push(`The OpenSea copy of your cheaper listing of ${name} #${item.tokenId} stays live: its order data could not be verified, so ${COPY_STAYS_LIVE}`);
         aiNotes.push(`NOT cancelled: the live OpenSea copy of ${listing.id}, cheaper than this listing. Tell the user it can still be filled on OpenSea and has to be cancelled there.`);
       }
       cancelLines.push([
-        [`your listing of ${name} #${item.tokenId}`, native(existingTotal, chainId)],
+        [`your ${listing.hidden ? 'hidden ' : ''}listing of ${name} #${item.tokenId}`, native(existingTotal, chainId)],
         ...verified.slice(1).map((twin): [string, string] => ['and its linked OpenSea listing', native(orderTotal(twin.components), chainId)]),
       ]);
       aiNotes.push(`Cancels first: ${listing.id}${verified.length > 1 ? ` and its OpenSea twin ${verified.slice(1).map(twin => twin.id).join(', ')}` : ''}.`);
@@ -325,8 +335,6 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
   card.rule();
   if (items.length > 1) card.row('Listed total', native(totalListed, chainId)).row('You receive in total', native(totalSeller, chainId));
   card.row('Expires', inDays(seconds, ctx.now()));
-  for (const contract of approvalsNeeded) card.text(`One-time approval: let the OpenSea conduit move your ${nameOf(contract)} when it sells (1 transaction, you pay gas).`);
-  if (approvalsNeeded.length === 0) card.text('No approval needed.');
   if (cancelLines.length > 0) {
     card.text(`First cancels ${cancelLines.length} cheaper listing${cancelLines.length === 1 ? '' : 's'} of yours on-chain, otherwise ${cancelLines.length === 1 ? 'it' : 'they'} would stay fillable:`);
     for (const [first, ...rest] of cancelLines) {
@@ -334,6 +342,8 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
       for (const [label, price] of rest) card.row(label, price, 4);
     }
   }
+  for (const contract of approvalsNeeded) card.text(`One-time approval: let the OpenSea conduit move your ${nameOf(contract)} when it sells (1 transaction, you pay gas).`);
+  if (approvalsNeeded.length === 0) card.text('No approval needed.');
   for (const note of notes) card.warn(note);
   card.text('Signing is free; the listing goes live once submitted.')
     .details([`Seaport ${shortHex(SEAPORT_ADDRESS)}`, `counter ${counter}`, `conduit ${shortHex(OPENSEA_CONDUIT_ADDRESS)}`]);
@@ -368,11 +378,7 @@ export async function executeListing(ctx: Ctx, plan: ListingPlan, commit: () => 
 
   commit();
   const run = async (): Promise<string> => {
-    for (const contract of stillNeeded) {
-      const sent = await txStep(log, `Approve the OpenSea conduit on ${contract}`, () => sendGuardedTx(ctx.chains, ctx.account, { chainId, to: contract, data: setApprovalData(), value: 0n }, nftContracts));
-      log.push(`Approved the OpenSea conduit on ${contract} (tx ${sent.hash}).`);
-    }
-
+    // Before any approval, which would make the cheaper orders fillable where the collection has none.
     for (const chunk of chunkCancels(plan.cancels)) {
       const sent = await txStep(log, 'Cancel your cheaper listings', () => sendGuardedTx(ctx.chains, ctx.account, { chainId, to: SEAPORT_ADDRESS, data: encodeSeaportCancel(chunk.map(target => target.components)), value: 0n }, nftContracts));
       const cancelled = cancelledOrderHashes(sent.logs);
@@ -386,6 +392,11 @@ export async function executeListing(ctx: Ctx, plan: ListingPlan, commit: () => 
         if (target.twinUnresolved) log.push(`OpenSea copy of ${target.id}: NOT cancelled, ${COPY_STAYS_LIVE}`);
         else if (target.twinOf && !cancelled.has(target.orderHash)) log.push(`${target.id}: NOT cancelled, ${COPY_STAYS_LIVE}`);
       }
+    }
+
+    for (const contract of stillNeeded) {
+      const sent = await txStep(log, `Approve the OpenSea conduit on ${contract}`, () => sendGuardedTx(ctx.chains, ctx.account, { chainId, to: contract, data: setApprovalData(), value: 0n }, nftContracts));
+      log.push(`Approved the OpenSea conduit on ${contract} (tx ${sent.hash}).`);
     }
 
     const twinOrders = plan.twins.filter((twin): twin is OrderComponents => twin !== null);

@@ -10,7 +10,7 @@ import { NFT_ABI, WRAPPED_NATIVE_ABI } from '../src/abi.js';
 import { ApiClient } from '../src/api.js';
 import { assertAllowedTx, createChains, gasLimitCap, TxRefusedError } from '../src/chain.js';
 import { loadConfig, type ConfirmMode } from '../src/config.js';
-import { WRAPPED_NATIVE, type SupportedChainId } from '../src/constants.js';
+import { PAYMENT_PROCESSOR_V2, WRAPPED_NATIVE, type SupportedChainId } from '../src/constants.js';
 import type { Ctx } from '../src/flows/common.js';
 import { loadWallet } from '../src/secret.js';
 import type { PendingTracker } from '../src/chain.js';
@@ -46,6 +46,8 @@ interface World {
   coin: Map<string, Hex>;
   reverse: Map<string, string>;
   revert: (call: Call, world: World) => Hex | null;
+  /** `contract:owner` pairs that still approve Payment Processor v2; an error is thrown by the read. */
+  paymentProcessor: Set<string> | Error;
   mine: boolean;
   broadcastFails: boolean;
   sent: Array<{ chainId: number; to: Address; data: Hex; value: bigint }>;
@@ -67,6 +69,7 @@ function newWorld(): World {
     coin: new Map([['friend.eth', FRIEND as Hex]]),
     reverse: new Map([[FRIEND, 'friend.eth']]),
     revert: () => null,
+    paymentProcessor: new Set(),
     mine: true,
     broadcastFails: false,
     sent: [],
@@ -120,6 +123,11 @@ function ethCall(world: World, call: { to?: string; data?: Hex; value?: string }
     }
     case 'balanceOf': return encodeFunctionResult({ abi: NFT_ABI, functionName: 'balanceOf', result: world.balances1155.get(`${to}:${decoded.args[1]}`) ?? 0n });
     case 'supportsInterface': return encodeFunctionResult({ abi: NFT_ABI, functionName: 'supportsInterface', result: world.erc1155.has(to) });
+    case 'isApprovedForAll': {
+      const [owner, operator] = (decoded.args as readonly string[]).map(value => value.toLowerCase());
+      if (world.paymentProcessor instanceof Error) throw world.paymentProcessor;
+      return encodeFunctionResult({ abi: NFT_ABI, functionName: 'isApprovedForAll', result: operator === PAYMENT_PROCESSOR_V2 && world.paymentProcessor.has(`${to}:${owner}`) });
+    }
     case 'safeTransferFrom':
     case 'safeBatchTransferFrom': {
       const revert = world.revert({ to, fn: decoded.functionName, args: decoded.args }, world);
@@ -385,6 +393,33 @@ describe('what can be sent', () => {
     expect(result.text).toMatch(/#1: sent, transaction 0x[0-9a-f]{64} confirmed/);
     expect(result.text).toMatch(/#2: FAILED \(Simulation failed/);
     expect(h.world.sent).toHaveLength(1);
+  });
+});
+
+describe('a recipient that still approves Payment Processor', () => {
+  const items = [{ contract: NFT721, tokenId: '1' }, { contract: NFT1155, tokenId: '7', amount: 1 }];
+
+  it.each([
+    ['approves it for one of the collections', new Set([`${NFT1155}:${FRIEND}`]), `Refused: the receiving wallet ${FRIEND} still lets Payment Processor move its NFTs of ${NFT1155}.`],
+    ['cannot be checked', new Error('rpc down'), `Could not check whether the receiving wallet ${FRIEND} still lets the exploited Payment Processor move its NFTs of ${NFT721}, ${NFT1155}.`],
+  ])('gets no NFTs, at the preview or right before sending, when it %s', async (_label, approvals, message) => {
+    const h = setup();
+    const confirmId = confirmIdOf(await previewOk(h, { chainId: 1, to: FRIEND, items }));
+    h.world.paymentProcessor = approvals;
+
+    expect(await h.call('preview_transfer', { chainId: 1, to: FRIEND, items })).toMatchObject({ isError: true, text: expect.stringContaining(message) });
+    expect(await h.call('execute', { confirmId })).toMatchObject({ isError: true, text: expect.stringContaining(message) });
+    expect(h.world.sent).toEqual([]);
+    expect(h.ctx.state.tradesToday()).toBe(0);
+  });
+
+  it('does not concern this wallet\'s own approval, ApeChain, or a send of funds alone', async () => {
+    const h = setup();
+    h.world.paymentProcessor = new Set([`${NFT721}:${TEST_ADDRESS}`]);
+    await previewOk(h, { chainId: 1, to: FRIEND, items });
+    h.world.paymentProcessor = new Error('must not be asked');
+    await previewOk(h, { chainId: 33139, to: FRIEND, items });
+    await previewOk(h, { chainId: 1, to: FRIEND, nativeAmount: '0.1' });
   });
 });
 

@@ -2,7 +2,8 @@ import { decodeFunctionData, encodeErrorResult, type Address, type Hex } from 'v
 import { describe, expect, it } from 'vitest';
 
 import { FULFILL_ADVANCED_ORDER_ABI, NFT_ABI, WRAPPED_NATIVE_ABI } from '../src/abi.js';
-import { OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, WRAPPED_NATIVE, ZERO_BYTES32 } from '../src/constants.js';
+import { OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, OPENSEA_FEE_RECIPIENT, SEAPORT_ADDRESS, WRAPPED_NATIVE, ZERO_BYTES32 } from '../src/constants.js';
+import { OPENSEA_SIGNED_ZONE } from '../src/seaport/opensea.js';
 import { hashOrderComponents, verifySeaportOrderSignature } from '../src/seaport/sign.js';
 import { buildListingOrder, buildOfferOrder, pickOrderComponents, serializeOrderComponents } from '../src/seaport/order.js';
 import vectors from './fixtures/seaport-vectors.json' with { type: 'json' };
@@ -144,6 +145,33 @@ describe('preview_listing + execute', () => {
     expect(result.text).not.toContain('OpenSea');
   });
 
+  describe('a cheaper listing that is out of the book', () => {
+    const relist = async (endsIn: number) => {
+      const cheap = { ...buildListingOrder({ offerer: TEST_ADDRESS, token: COLLECTION, tokenId: '7', isErc1155: false, unitPriceWei: ETH / 2n, feeBps: 100, feeRecipient: MAINNET_FEE_RECIPIENT, counter: 0n, durationSeconds: 86400, nowSeconds: NOW / 1000 - 1000 }), endTime: BigInt(NOW / 1000 + endsIn) };
+      const cheapHash = hashOrderComponents(cheap);
+      const h = harness({ logsFor: tx => (tx.to === SEAPORT_ADDRESS ? cancelLogs([cheapHash], TEST_ADDRESS) : []) });
+      setupListing(h);
+      h.api.routes.set('GET /v1/listings', (_body, url) => (url.searchParams.get('status') === 'inactive' ? [{ askId: `oswiki-${cheapHash}`, contract: { address: COLLECTION }, tokenId: '7', maker: TEST_ADDRESS, price: { amount: { decimal: 0.5 } } }] : []));
+      h.api.routes.set(`GET /v1/orders/asks/oswiki-${cheapHash}/components`, () => ({ orderHash: cheapHash, parameters: serializeOrderComponents(cheap) }));
+      const preview = await h.call('preview_listing', listArgs('2'));
+      const result = await h.call('execute', { confirmId: confirmIdOf(preview.text) });
+      expect(result.isError, result.text).toBe(false);
+      return { card: flat(preview.text), sent: h.chain.sent.map(tx => tx.to) };
+    };
+
+    it('is cancelled first, before the approval that would make it fillable again', async () => {
+      const { card, sent } = await relist(86_400);
+      expect(card).toMatch(/First cancels 1 cheaper listing of yours on-chain.*your hidden listing of .*Otherdeed.*One-time approval/);
+      expect(sent).toEqual([SEAPORT_ADDRESS, COLLECTION]);
+    });
+
+    it('costs no cancel once it has ended', async () => {
+      const { card, sent } = await relist(-60);
+      expect(card).not.toContain('First cancels');
+      expect(sent).toEqual([COLLECTION]);
+    });
+  });
+
   it('says so when the OpenSea copy of a cheaper listing stays live, on the card and after listing', async () => {
     const cheap = buildListingOrder({ offerer: TEST_ADDRESS, token: COLLECTION, tokenId: '7', isErc1155: false, unitPriceWei: ETH / 2n, feeBps: 100, feeRecipient: MAINNET_FEE_RECIPIENT, counter: 0n, durationSeconds: 86400, nowSeconds: NOW / 1000 - 1000 });
     const cheapHash = hashOrderComponents(cheap);
@@ -167,6 +195,47 @@ describe('preview_listing + execute', () => {
     const missed = await relist({ orderHash: copyHash, status: 'posted', parameters: serializeOrderComponents(cheapCopy) });
     expect(missed.card).toContain(`and its OpenSea twin opensea-${copyHash}`);
     expect(missed.result.text).toContain(`opensea-${copyHash}: NOT cancelled`);
+  });
+
+  describe('an old listing at the same price', () => {
+    const own = (unitPriceWei: bigint) => buildListingOrder({ offerer: TEST_ADDRESS, token: COLLECTION, tokenId: '7', isErc1155: false, unitPriceWei, feeBps: 100, feeRecipient: MAINNET_FEE_RECIPIENT, counter: 0n, durationSeconds: 86400, nowSeconds: NOW / 1000 - 1000 });
+    const old = own(2n * ETH);
+    const oldHash = hashOrderComponents(old);
+    const relist = async (copy: { orderHash: Hex; status: string; parameters: unknown }, extra: Record<string, unknown> = {}) => {
+      const h = harness({ logsFor: tx => (tx.to === SEAPORT_ADDRESS ? cancelLogs([oldHash, copy.orderHash], TEST_ADDRESS) : []) });
+      setupListing(h);
+      h.chain.approvals.add(COLLECTION);
+      const opensea = { chain: 'ethereum', protocolAddress: SEAPORT_ADDRESS, conduitKey: OPENSEA_CONDUIT_KEY, zone: OPENSEA_SIGNED_ZONE, orderType: 3, feeRecipient: OPENSEA_FEE_RECIPIENT, feeBps: 100, creatorFees: [] };
+      h.api.routes.set('POST /v1/listings/requirements', () => listingRequirements(1, [], { items: [{ contract: COLLECTION, tokenId: '7', blocked: false, reason: null, royaltyRecipient: null, royaltyWei: '0', opensea }] }));
+      h.api.routes.set('GET /v1/listings', () => [{ askId: `oswiki-${oldHash}`, contract: { address: COLLECTION }, tokenId: '7', maker: TEST_ADDRESS, price: { amount: { decimal: 2 } } }]);
+      h.api.routes.set(`GET /v1/orders/asks/oswiki-${oldHash}/components`, () => ({ orderHash: oldHash, parameters: serializeOrderComponents(old), opensea: copy }));
+      const preview = await h.call('preview_listing', listArgs('2', extra));
+      expect(preview.isError, preview.text).toBe(false);
+      return { h, preview };
+    };
+
+    it.each([
+      ['higher new OpenSea price', { crossListOpenSea: true, openSeaMarkupBps: 1000 }, 2n * ETH, 'posted', true],
+      ['higher new OpenSea price, old post failed', { crossListOpenSea: true, openSeaMarkupBps: 1000 }, 2n * ETH, 'failed', true],
+      ['no new OpenSea copy, old one under the new price', {}, 18n * ETH / 10n, 'posted', true],
+      ['same OpenSea price', { crossListOpenSea: true }, 2n * ETH, 'posted', false],
+      ['no new OpenSea copy, old one above the new price', {}, 22n * ETH / 10n, 'posted', false],
+    ])('is cancelled first when its OpenSea copy would sell cheaper: %s', async (_name, extra, copyWei, status, cancels) => {
+      const copy = own(copyWei);
+      const copyHash = hashOrderComponents(copy);
+      const { h, preview } = await relist({ orderHash: copyHash, status, parameters: serializeOrderComponents(copy) }, extra);
+      expect(preview.text.includes(`Cancels first: oswiki-${oldHash} and its OpenSea twin opensea-${copyHash}.`)).toBe(cancels);
+      const result = await h.call('execute', { confirmId: confirmIdOf(preview.text) });
+      expect(result.isError, result.text).toBe(false);
+      expect(h.chain.sent.map(tx => tx.to)).toEqual(cancels ? [SEAPORT_ADDRESS] : []);
+      expect(result.text).toContain('Listed: oswiki-0x');
+    });
+
+    it('stays, with a warning, when its live OpenSea copy cannot be read', async () => {
+      const { preview } = await relist({ orderHash: hashOrderComponents(own(ETH)), status: 'posted', parameters: null });
+      expect(flat(preview.text)).toContain('of #7, so it is NOT cancelled; if it is cheaper, it can still be filled on OpenSea until it expires. Cancel it on OpenSea.');
+      expect(preview.text).not.toContain('Cancels first');
+    });
   });
 });
 

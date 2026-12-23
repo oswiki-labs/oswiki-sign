@@ -153,9 +153,14 @@ function chainsFor(chainId: number | undefined): SupportedChainId[] {
 
 export async function myListings(ctx: Ctx, input: { chainId?: number }): Promise<string> {
   const maker = ctx.account.address.toLowerCase();
-  const rows = await Promise.all(chainsFor(input.chainId).map(async chainId => ({ chainId, rows: await ctx.api.makerListings(chainId, maker) })));
-  const lines = rows.flatMap(({ chainId, rows: listings }) => listings.map(row => `- [${CHAIN_NAME[chainId]}] ${row.id}: ${row.contract} #${row.tokenId ?? '?'} at ${row.price ?? '?'} ${NATIVE_SYMBOL[chainId]}`));
-  return lines.length === 0 ? `No active OSWiki listings for ${maker}.` : [`Active OSWiki listings of ${maker}:`, ...lines].join('\n');
+  const rows = await Promise.all(chainsFor(input.chainId).map(async chainId => ({ chainId, rows: await ctx.api.signedListings(chainId, maker) })));
+  const linesOf = (hidden: boolean) => rows.flatMap(({ chainId, rows: listings }) => listings.filter(row => !!row.hidden === hidden).map(row => `- [${CHAIN_NAME[chainId]}] ${row.id}: ${row.contract} #${row.tokenId ?? '?'} at ${row.price ?? '?'} ${NATIVE_SYMBOL[chainId]}`));
+  const active = linesOf(false);
+  const hidden = linesOf(true);
+  return [
+    ...(active.length === 0 ? [`No active OSWiki listings for ${maker}.`] : [`Active OSWiki listings of ${maker}:`, ...active]),
+    ...(hidden.length === 0 ? [] : ['Hidden listings, out of the book but still signed (they can sell again at their price until cancelled on-chain):', ...hidden]),
+  ].join('\n');
 }
 
 export async function myOffers(ctx: Ctx, input: { chainId?: number }): Promise<string> {

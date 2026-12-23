@@ -14,6 +14,7 @@ import { hashOrderComponents } from '../seaport/sign.js';
 import { checkBuyCollection, PRICE_OVER_FLOOR_FACTOR, type CollectionCheck } from './collection-check.js';
 import { assertBuyingEnabled, assertCollectionAllowed, assertMaxBuy, chainOf, GuardError, me, type Ctx } from './common.js';
 import { boundedAllowance, ownOpenOffersWei } from './offer.js';
+import { assertSafeReceiver } from './payment-processor.js';
 import { afterSends, txStep } from './tx-steps.js';
 
 export const MAX_BUY_ITEMS = 20;
@@ -202,6 +203,7 @@ export async function previewBuy(ctx: Ctx, input: { chainId: number; askIds: str
     wrappedWei > 0n ? readWrappedFunding(client, chainId, wallet) : Promise.resolve(null),
     wrappedWei > 0n ? ownOpenOffersWei(ctx, chainId, wallet) : Promise.resolve(null),
     ctx.api.verifiedCollections(chainId).catch(() => null).then(verified => Promise.all(contracts.map(contract => checkBuyCollection(ctx, chainId, contract, verified)))),
+    assertSafeReceiver(client, chainId, wallet, contracts, 'buyer'),
   ]);
   const checkOf = new Map<string, CollectionCheck>(contracts.map((contract, i) => [contract, checks[i]!]));
   if (balance < nativeWei) throw new GuardError(`Not enough ${NATIVE_SYMBOL[chainId]}: the purchase costs ${native(nativeWei, chainId)}, the wallet has ${native(balance, chainId)}.`);
@@ -298,6 +300,8 @@ export async function executeBuy(ctx: Ctx, plan: BuyPlan, commit: () => void): P
   const { nativeWei, wrappedWei, total } = totals(loaded);
   if (total !== plan.totalValue || nativeWei !== plan.nativeValue || wrappedWei !== plan.wrappedValue) throw new GuardError('The total changed since the preview. Run the preview again.');
   assertMaxBuy(ctx.config, chainId, total, 'This purchase');
+
+  await assertSafeReceiver(ctx.chains.client(chainId), chainId, wallet, loaded.map(entry => entry.contract), 'buyer');
 
   let approveWei: bigint | null = null;
   if (wrappedWei > 0n) {

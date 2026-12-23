@@ -30,7 +30,7 @@ import {
 import { ApiClient } from '../src/api.js';
 import { createChains } from '../src/chain.js';
 import { SettingsStore } from '../src/settings.js';
-import { OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, WRAPPED_NATIVE, type SupportedChainId } from '../src/constants.js';
+import { OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, PAYMENT_PROCESSOR_V2, SEAPORT_ADDRESS, WRAPPED_NATIVE, type SupportedChainId } from '../src/constants.js';
 import type { Ctx } from '../src/flows/common.js';
 import { loadWallet } from '../src/secret.js';
 import { createToolHandler, type ToolHandler } from '../src/server.js';
@@ -78,6 +78,8 @@ export interface ChainState {
   receipts: Map<string, unknown>;
   /** Collections whose transfer validator refuses the OpenSea conduit as caller. */
   conduitBlocked: Set<string>;
+  /** What Payment Processor v2 may still take: `contract:owner` for NFTs, an amount of WETH; an error is thrown by the read. */
+  paymentProcessor: { nfts: Set<string> | Error; weth: bigint | Error };
 }
 
 export function newChainState(): ChainState {
@@ -98,6 +100,7 @@ export function newChainState(): ChainState {
     calls: [],
     receipts: new Map(),
     conduitBlocked: new Set(),
+    paymentProcessor: { nfts: new Set(), weth: 0n },
   };
 }
 
@@ -223,7 +226,12 @@ function ethCall(state: ChainState, call: { to: string; data: Hex; from?: string
   if (wrappedTokens.includes(to)) {
     const decoded = decodeFunctionData({ abi: WRAPPED_NATIVE_ABI, data: call.data });
     if (decoded.functionName === 'balanceOf') return encodeFunctionResult({ abi: WRAPPED_NATIVE_ABI, functionName: 'balanceOf', result: state.wrappedBalance });
-    if (decoded.functionName === 'allowance') return encodeFunctionResult({ abi: WRAPPED_NATIVE_ABI, functionName: 'allowance', result: state.allowance });
+    if (decoded.functionName === 'allowance') {
+      const { weth } = state.paymentProcessor;
+      const ofPaymentProcessor = (decoded.args[1] as string).toLowerCase() === PAYMENT_PROCESSOR_V2;
+      if (ofPaymentProcessor && weth instanceof Error) throw weth;
+      return encodeFunctionResult({ abi: WRAPPED_NATIVE_ABI, functionName: 'allowance', result: ofPaymentProcessor ? weth as bigint : state.allowance });
+    }
     return '0x';
   }
   const decoded = decodeFunctionData({ abi: NFT_ABI, data: call.data });
@@ -234,7 +242,13 @@ function ethCall(state: ChainState, call: { to: string; data: Hex; from?: string
       return encodeFunctionResult({ abi: NFT_ABI, functionName: 'ownerOf', result: owner as Address });
     }
     case 'balanceOf': return encodeFunctionResult({ abi: NFT_ABI, functionName: 'balanceOf', result: state.balances1155.get(`${to}:${decoded.args[1]}`) ?? 0n });
-    case 'isApprovedForAll': return encodeFunctionResult({ abi: NFT_ABI, functionName: 'isApprovedForAll', result: state.approvals.has(to) && (decoded.args[1] as string).toLowerCase() === OPENSEA_CONDUIT_ADDRESS });
+    case 'isApprovedForAll': {
+      const [owner, operator] = (decoded.args as readonly string[]).map(value => value.toLowerCase());
+      const { nfts } = state.paymentProcessor;
+      if (operator === PAYMENT_PROCESSOR_V2 && nfts instanceof Error) throw nfts;
+      const approved = operator === PAYMENT_PROCESSOR_V2 ? (nfts as Set<string>).has(`${to}:${owner}`) : state.approvals.has(to) && operator === OPENSEA_CONDUIT_ADDRESS;
+      return encodeFunctionResult({ abi: NFT_ABI, functionName: 'isApprovedForAll', result: approved });
+    }
     case 'supportsInterface': return encodeFunctionResult({ abi: NFT_ABI, functionName: 'supportsInterface', result: state.erc1155.has(to) });
     case 'transferFrom':
     case 'safeTransferFrom':

@@ -554,6 +554,19 @@ describe('preview_cancel all / by collection', () => {
     expect(h.api.requests.find(request => request.path === '/v1/listings')!.query).toMatchObject({ maker: TEST_ADDRESS, status: 'active' });
   });
 
+  it('takes the hidden listings along, which stay fillable until they are cancelled', async () => {
+    const h = harness();
+    const ids = setupCancel(h);
+    const all = h.api.routes.get('GET /v1/listings')!;
+    h.api.routes.set('GET /v1/listings', (body, url) => (all(body, url) as Array<{ askId: string }>).filter(row => (row.askId === ids.b) === (url.searchParams.get('status') === 'inactive')));
+    const preview = await h.call('preview_cancel', { chainId: 1, all: true });
+    expect(flat(preview.text)).toContain('Collected by oswiki-sign: 2 open listings and 1 open offer of this wallet.');
+    expect(preview.text).toContain(ids.b);
+
+    const mine = await h.call('my_listings', { chainId: 1 });
+    expect(mine.text).toMatch(new RegExp(`Active OSWiki listings.*${ids.a}.*Hidden listings, out of the book but still signed.*${ids.b}`, 's'));
+  });
+
   it('limits to one collection and one side', async () => {
     const h = harness();
     const ids = setupCancel(h);
