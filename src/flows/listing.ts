@@ -6,7 +6,7 @@ import { getOswikiFeeRecipient, OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SE
 import { native, parsePositiveAmount } from '../format.js';
 import { bpsLabel, Card, inDays, percentLabel, shortHex, type CardPreview } from '../format-card.js';
 import { cancelledOrderHashes } from '../seaport/fulfill.js';
-import { chunkCancels, encodeSeaportCancel, prepareListingCancels, type SeaportCancelTarget } from '../seaport/cancel.js';
+import { chunkCancels, encodeSeaportCancel, prepareLinkedCancels, type SeaportCancelTarget } from '../seaport/cancel.js';
 import {
   assertSeaportRequirements,
   checkRoyaltyCap,
@@ -293,7 +293,7 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
       let targets: SeaportCancelTarget[];
       try {
         const stored = await ctx.api.askComponents(chainId, listing.id);
-        targets = prepareListingCancels(listing.id, stored.components, stored.twin, offerer);
+        targets = prepareLinkedCancels(listing.id, stored.components, stored.twin, offerer);
       } catch {
         notes.push(`Could not verify your existing listing ${shortHex(listing.id)} of #${item.tokenId}, so it is NOT cancelled; if it is cheaper it stays fillable. Check it with my_listings.`);
         continue;

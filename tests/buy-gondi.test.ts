@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 
 import { FULFILL_ADVANCED_ORDER_ABI, FULFILL_AVAILABLE_ADVANCED_ORDERS_ABI, WRAPPED_NATIVE_ABI, type SeaportAdvancedOrder } from '../src/abi.js';
 import type { CollectionListing } from '../src/api.js';
-import { GONDI_FEE_RECIPIENT, SEAPORT_ADDRESS, WRAPPED_NATIVE, ZERO_ADDRESS } from '../src/constants.js';
+import { GONDI_FEE_RECIPIENT, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, WRAPPED_NATIVE, ZERO_ADDRESS } from '../src/constants.js';
 import { BUY_ASK_ID_RE, marketplaceOf } from '../src/flows/buy.js';
 import { isBuyableRow } from '../src/flows/references.js';
 import { orderHashFromAskId, readAdvancedOrder } from '../src/seaport/fulfill.js';
@@ -117,7 +117,7 @@ function buyData(params: Params, options: { wallet?: Address; signature?: string
   };
 }
 
-const expectFor = (params: Params) => ({ chainId: 1, contract: params.offer[0]!.token, tokenId: params.offer[0]!.identifierOrCriteria, wallet: TEST_ADDRESS, nowSeconds: NOW_SECONDS });
+const expectFor = (params: Params) => ({ askId: `gondi-${hashOf(params)}`, chainId: 1, contract: params.offer[0]!.token, tokenId: params.offer[0]!.identifierOrCriteria, wallet: TEST_ADDRESS, nowSeconds: NOW_SECONDS });
 
 describe('Gondi askIds', () => {
   it('parses gondi- ids and never treats an unknown prefix as OpenSea', () => {
@@ -167,13 +167,47 @@ describe('Gondi buy guard', () => {
     expect(guarded.otherFeesWei).toBe(ETH / 20n);
   });
 
+  it('accepts conduitKey 0 and the OpenSea conduit key only', () => {
+    const params = { ...gondiListing(), conduitKey: OPENSEA_CONDUIT_KEY };
+    const guarded = assertGondiSeaportOrder(buyData(params), expectFor(params));
+    expect(guarded.order.parameters.conduitKey).toBe(OPENSEA_CONDUIT_KEY);
+    expect(guarded.value).toBe(ETH);
+    rejects({ ...gondiListing(), conduitKey: `0x${'11'.repeat(32)}` }, /conduitKey must be 0 or the OpenSea conduit key/);
+  });
+
+  it('accepts a 65-byte or a bulk signature and refuses every other length', () => {
+    const params = gondiListing();
+    const guard = (signature: string) => assertGondiSeaportOrder(buyData(params, { signature }), expectFor(params)).order.signature;
+    const proof = (words: number) => `000001${'cd'.repeat(32 * words)}`;
+    for (const words of [1, 3, 7, 24]) {
+      for (const bytes of [64, 65]) {
+        const bulk = `0x${'ab'.repeat(bytes)}${proof(words)}`;
+        expect(guard(bulk)).toBe(bulk);
+      }
+    }
+    const refused = ['0x', `0x${'ab'.repeat(64)}`, `${SIGNATURE}00`, `${SIGNATURE}000001`, `${SIGNATURE}${proof(1)}cd`, `${SIGNATURE}${proof(25)}`];
+    for (const signature of refused) expect(() => guard(signature), signature.slice(0, 20)).toThrow(GondiOrderGuardError);
+  });
+
+  it('names the listing in every refusal', () => {
+    const params = gondiListing();
+    const askId = `gondi-${hashOf(params)}`;
+    const changes: Array<(data: ReturnType<typeof buyData>) => unknown> = [
+      data => ({ ...data, marketplace: 'opensea' }),
+      data => ({ ...data, orderData: null }),
+      data => ({ ...data, orderData: { ...data.orderData, parameters: { ...params, salt: 'x' } } }),
+      data => ({ ...data, orderData: { ...data.orderData, fulfillerConduitKey: OPENSEA_CONDUIT_KEY } }),
+      data => ({ ...data, value: '1' }),
+    ];
+    for (const change of changes) expect(() => assertGondiSeaportOrder(change(buyData(params)) as GondiBuyData, expectFor(params))).toThrow(`Gondi order ${askId} rejected: `);
+  });
+
   const rejects = (params: Params, reason: RegExp, change: (data: ReturnType<typeof buyData>) => unknown = data => data) => {
     expect(() => assertGondiSeaportOrder(change(buyData(params)) as GondiBuyData, expectFor(gondiListing()))).toThrow(GondiOrderGuardError);
     expect(() => assertGondiSeaportOrder(change(buyData(params)) as GondiBuyData, expectFor(gondiListing()))).toThrow(reason);
   };
 
-  it('refuses a conduit, a zone or a zone hash', () => {
-    rejects({ ...gondiListing(), conduitKey: vectors.orders.erc721.parameters.conduitKey }, /conduitKey must be 0/);
+  it('refuses a zone or a zone hash', () => {
     rejects({ ...gondiListing(), zone: '0x000056f7000000ece9003ca63978907a00ffd100' }, /zone must be 0/);
     rejects({ ...gondiListing(), zoneHash: `0x${'11'.repeat(32)}` }, /zone must be 0/);
   });
@@ -210,11 +244,11 @@ describe('Gondi buy guard', () => {
     rejects({ ...gondiListing(), startTime: String(NOW_SECONDS + 60n) }, /not active yet/);
   });
 
-  it('refuses a wrong value, a non-65-byte signature, another recipient, foreign calldata and other marketplaces', () => {
+  it('refuses a wrong value, another recipient, a fulfiller conduit, foreign calldata and other marketplaces', () => {
     rejects(gondiListing(), /exact order total/, data => ({ ...data, value: '1' }));
     rejects(gondiListing({ token: WETH }), /takes no value/, data => ({ ...data, value: ETH.toString() }));
-    rejects(gondiListing(), /65 bytes/, data => ({ ...data, orderData: { ...data.orderData, signature: `0x${'ab'.repeat(64)}` } }));
     rejects(gondiListing(), /would not go to this wallet/, data => ({ ...data, orderData: { ...data.orderData, recipient: OTHER_SELLER } }));
+    rejects(gondiListing(), /unexpected fulfiller conduit/, data => ({ ...data, orderData: { ...data.orderData, fulfillerConduitKey: OPENSEA_CONDUIT_KEY } }));
     rejects(gondiListing(), /server calldata/, data => ({ ...data, data: '0x1234' }));
     rejects(gondiListing(), /currency does not match/, data => ({ ...data, currency: { address: WETH } }));
     rejects(gondiListing(), /expectedItem/, data => ({ ...data, expectedItem: undefined }));
@@ -272,7 +306,7 @@ describe('preview_buy + execute for Gondi listings', () => {
     expect((await h.call('preview_buy', { chainId: 1, askIds: [askId] })).text).toMatch(/does not hash/);
     const h2 = harness();
     const askId2 = setupGondi(h2, params, data => ({ ...data, marketplace: 'opensea' }));
-    expect((await h2.call('preview_buy', { chainId: 1, askIds: [askId2] })).text).toMatch(/Gondi order rejected: not served as a Gondi listing/);
+    expect((await h2.call('preview_buy', { chainId: 1, askIds: [askId2] })).text).toContain(`Gondi order ${askId2} rejected: not served as a Gondi listing`);
     expect(h2.chain.sent).toHaveLength(0);
   });
 
@@ -386,5 +420,66 @@ describe('preview_buy + execute for Gondi listings', () => {
     expect(preview.isError, preview.text).toBe(false);
     expect(flat(preview.text)).toContain(`- ${askId}: `);
     expect(h.api.requests.filter(request => request.path.endsWith('/buy-data')).map(request => request.path)).toEqual([`/v1/listings/${askId}/buy-data`]);
+  });
+
+  function setupCollection(h: Harness, listings: Array<{ params: Params; change?: (data: ReturnType<typeof buyData>) => unknown }>): string[] {
+    const askIds = listings.map(({ params, change }) => setupGondi(h, params, change));
+    const profile = { address: COLLECTION, name: 'Otherdeed Expanded', slug: 'otherdeed-expanded', verified: true, stats: { floorPrice: 0.9, currency: 'ETH' } };
+    h.api.routes.set('GET /v1/collections/otherdeed-expanded', () => profile);
+    h.api.routes.set(`GET /v1/collections/${COLLECTION}`, () => profile);
+    h.api.routes.set('GET /v1/listings', () => listings.map(({ params }, i) => ({
+      askId: askIds[i], contract: { address: COLLECTION }, tokenId: params.offer[0]!.identifierOrCriteria, maker: OTHER_SELLER,
+      price: { amount: { decimal: Number(params.consideration.reduce((sum, c) => sum + BigInt(c.startAmount), 0n)) / 1e18 }, currency: { symbol: 'ETH', address: ZERO_ADDRESS } }, marketplace: 'gondi', buyableViaApi: true,
+    })));
+    return askIds;
+  }
+  const foreignConduit = (tokenId: string) => ({ params: { ...gondiListing({ tokenId }), conduitKey: `0x${'11'.repeat(32)}` } });
+
+  it('leaves refused Gondi listings out of a collection buy, however many, and names them', async () => {
+    const h = harness();
+    const bad = ['11', '12', '13', '14', '15', '16'].map(foreignConduit);
+    const askIds = setupCollection(h, [...bad, { params: gondiListing({ tokenId: '7' }) }]);
+    const preview = await h.call('preview_buy', { chainId: 1, collection: 'otherdeed-expanded' });
+    expect(preview.isError, preview.text).toBe(false);
+    expect(preview.text).toContain('Buying 1 Gondi listing for');
+    expect(flat(preview.text)).toContain(`- ${askIds[6]}: `);
+    expect(flat(preview.text)).toContain('Left out: 6 Gondi listings that failed the safety check (#11, #12, #13, #14, #15, #16).');
+    for (const askId of askIds.slice(0, 6)) expect(preview.text).toContain(`${askId} (conduitKey must be 0 or the OpenSea conduit key)`);
+  });
+
+  it('drops every refused listing of one pick at once and fills the count with the next ones', async () => {
+    const h = harness();
+    const askIds = setupCollection(h, [foreignConduit('11'), foreignConduit('12'), { params: gondiListing({ tokenId: '7' }) }, { params: gondiListing({ tokenId: '8' }) }]);
+    const preview = await h.call('preview_buy', { chainId: 1, collection: 'otherdeed-expanded', count: 2 });
+    expect(preview.isError, preview.text).toBe(false);
+    expect(preview.text).toContain('Buying 2 Gondi listings for');
+    expect(preview.text).not.toContain('you asked for');
+    const loads = h.api.requests.filter(request => request.path.endsWith('/buy-data')).map(request => /gondi-0x[0-9a-f]{64}/.exec(request.path)![0]);
+    expect(loads).toEqual(askIds);
+  });
+
+  it('says what was left out when nothing else is for sale, and still refuses an exact askId', async () => {
+    const h = harness();
+    const [askId] = setupCollection(h, [foreignConduit('11')]);
+    const byCollection = await h.call('preview_buy', { chainId: 1, collection: 'otherdeed-expanded' });
+    expect(byCollection.isError).toBe(true);
+    expect(byCollection.text).toContain('No buyable listing of Otherdeed Expanded on Ethereum. Left out: 1 Gondi listing that failed the safety check (#11). Nothing was sent.');
+    const exact = await h.call('preview_buy', { chainId: 1, askIds: [askId!] });
+    expect(exact.isError).toBe(true);
+    expect(exact.text).toContain(`Gondi order ${askId} rejected: conduitKey must be 0 or the OpenSea conduit key. Nothing was sent.`);
+  });
+
+  it('buys a listing on the OpenSea conduit with a bulk signature, itself still without a fulfiller conduit', async () => {
+    const params = { ...gondiListing(), conduitKey: OPENSEA_CONDUIT_KEY };
+    const signature = `${SIGNATURE}000001${'cd'.repeat(96)}`;
+    const h = harness({ logsFor: () => [boughtLog(hashOf(params), OTHER_SELLER, { token: COLLECTION, identifier: 7n, amount: 1n }, ETH)] });
+    const askId = setupGondi(h, params, data => ({ ...data, orderData: { ...data.orderData, signature } }));
+    const preview = await h.call('preview_buy', { chainId: 1, askIds: [askId] });
+    expect(preview.isError, preview.text).toBe(false);
+    const result = await h.call('execute', { confirmId: confirmIdOf(preview.text) });
+    expect(result.text).toContain(`${askId}: bought`);
+    const decoded = decodeFunctionData({ abi: FULFILL_ADVANCED_ORDER_ABI, data: h.chain.sent[0]!.data.slice(0, -8) as Hex });
+    expect((decoded.args[0] as SeaportAdvancedOrder).signature).toBe(signature);
+    expect(decoded.args[2]).toBe(ZERO32);
   });
 });

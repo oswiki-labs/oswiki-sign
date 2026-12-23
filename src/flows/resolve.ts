@@ -7,7 +7,7 @@ import { native, parsePositiveAmount } from '../format.js';
 import { addCardText, addCardWarning, chainLabel, shortHex, type CardPreview } from '../format-card.js';
 import { MAX_LISTINGS_PER_REQUEST } from '../seaport/listing.js';
 import { previewAcceptOffer, type AcceptPlan } from './accept.js';
-import { MARKETPLACE_NAME, MAX_BUY_ITEMS, previewBuy, type BuyPlan } from './buy.js';
+import { MARKETPLACE_NAME, MAX_BUY_ITEMS, previewBuy, RefusedGondiListingsError, type BuyPlan } from './buy.js';
 import { MAX_CANCELS, previewCancel, type CancelPlan } from './cancel.js';
 import { ADDRESS_RE, assertBuyingEnabled, assertCollectionAllowed, chainOf, floorToWei, GuardError, me, readIsErc1155, TOKEN_ID_RE, type Ctx } from './common.js';
 import { previewListing, type ListingInput, type ListingPlan } from './listing.js';
@@ -237,17 +237,27 @@ export async function previewBuyAuto(ctx: Ctx, input: BuyInput): Promise<CardPre
   const skippedText = [own > 0 ? `${own} of your own` : '', unsupported > 0 ? `${unsupported} not buyable here (marketplace or order type)` : '', aboveMax > 0 ? `${aboveMax} above maxPrice` : ''].filter(Boolean).join(', ');
 
   const dropped = new Set<string>();
+  const refused = new Map<string, string>();
+  const leftOut = () => `Left out: ${plural(refused.size, 'Gondi listing')} that failed the safety check (${rows.filter(row => refused.has(row.askId)).map(row => `#${row.tokenId}`).join(', ')}).`;
   let preview: CardPreview<BuyPlan> | null = null;
   let picked: typeof pool = [];
   for (let attempt = 0; attempt <= BUY_RETRIES && !preview; attempt++) {
     picked = pool.filter(row => !dropped.has(row.askId)).slice(0, count);
     if (picked.length === 0) {
-      throw new GuardError(`No buyable listing of ${name} on ${chainLabel(chainId)}${maxWei !== null ? ` at or under ${native(maxWei, chainId)}` : ''}${skippedText ? ` (skipped: ${skippedText})` : ''}. Nothing was sent.`);
+      throw new GuardError(`No buyable listing of ${name} on ${chainLabel(chainId)}${maxWei !== null ? ` at or under ${native(maxWei, chainId)}` : ''}${skippedText ? ` (skipped: ${skippedText})` : ''}.${refused.size > 0 ? ` ${leftOut()}` : ''} Nothing was sent.`);
     }
     let result: CardPreview<BuyPlan>;
     try {
       result = await previewBuy(ctx, { chainId, askIds: picked.map(row => row.askId) });
     } catch (err) {
+      if (err instanceof RefusedGondiListingsError) {
+        for (const { askId, reason } of err.refused) {
+          dropped.add(askId);
+          refused.set(askId, reason);
+        }
+        attempt--;
+        continue;
+      }
       const message = String((err as { message?: unknown } | null)?.message ?? '').toLowerCase();
       const bad = picked.filter(row => message.includes(row.askId));
       if (bad.length === 0 || attempt === BUY_RETRIES) throw err;
@@ -278,6 +288,10 @@ export async function previewBuyAuto(ctx: Ctx, input: BuyInput): Promise<CardPre
   const found = preview.plan.entries.length;
   const lines = [`Picked by oswiki-sign: the ${found === 1 ? 'cheapest buyable listing' : `${found} cheapest buyable listings`} of ${name}${maxWei !== null ? `, each at most ${native(maxWei, chainId)}` : ''}.`];
   const notes = [`Picked from the collection's active listings (cheapest first): ${preview.plan.entries.map(entry => entry.askId).join(', ')}.`];
+  if (refused.size > 0) {
+    lines.push(leftOut());
+    notes.push(`Left out, refused by oswiki-sign: ${[...refused].map(([askId, reason]) => `${askId} (${reason})`).join('; ')}. Tell the user.`);
+  }
   if (found < count) {
     const short = `Only ${plural(found, 'buyable listing')} found, you asked for ${count}${skippedText ? ` (skipped: ${skippedText})` : ''}.`;
     lines.push(short);

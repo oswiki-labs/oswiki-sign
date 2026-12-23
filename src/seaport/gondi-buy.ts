@@ -1,12 +1,13 @@
 import type { Address } from 'viem';
 
 import { encodeFulfillAdvancedOrder } from '../abi.js';
-import { GONDI_FEE_BPS, GONDI_FEE_RECIPIENT, SEAPORT_ADDRESS, WRAPPED_NATIVE, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
+import { GONDI_FEE_BPS, GONDI_FEE_RECIPIENT, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, WRAPPED_NATIVE, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
 import { readAdvancedOrder, type BuyData, type GuardedSeaportOrder } from './fulfill.js';
+import { isBulkSignatureLength } from './sign.js';
 
 export class GondiOrderGuardError extends Error {
-  constructor(reason: string) {
-    super(`Gondi order rejected: ${reason}. Nothing was sent.`);
+  constructor(readonly askId: string, readonly reason: string) {
+    super(`Gondi order ${askId} rejected: ${reason}. Nothing was sent.`);
     this.name = 'GondiOrderGuardError';
   }
 }
@@ -20,6 +21,7 @@ export interface GondiBuyData extends BuyData {
 }
 
 export interface GondiOrderExpectation {
+  askId: string;
   chainId: number;
   contract: string;
   tokenId: string;
@@ -37,7 +39,7 @@ export interface GuardedGondiOrder extends GuardedSeaportOrder {
 }
 
 const MAX_LEGS_AFTER_SELLER = 3;
-const SIGNATURE_65_RE = /^0x[0-9a-f]{130}$/;
+const GONDI_CONDUIT_KEYS: readonly string[] = [ZERO_BYTES32, OPENSEA_CONDUIT_KEY];
 
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -49,13 +51,13 @@ function decimal(value: unknown): bigint | null {
 }
 
 /**
- * Buy-side check of a Gondi listing: a plain signed Seaport 1.6 order (zone 0, conduitKey 0), seller leg first,
- * then the 0.5% Gondi fee and at most two more legs, all in the native coin (value = total) or all in wrapped
+ * Buy-side check of a Gondi listing: a signed Seaport 1.6 order (zone 0, conduitKey 0 or OpenSea's), seller leg
+ * first, then the 0.5% Gondi fee and at most two more legs, all in the native coin (value = total) or all in wrapped
  * native (value 0, paid through an exact allowance to Seaport). The struct hash is checked by the caller.
  */
 export function assertGondiSeaportOrder(data: GondiBuyData, expected: GondiOrderExpectation): GuardedGondiOrder {
   const fail = (reason: string): never => {
-    throw new GondiOrderGuardError(reason);
+    throw new GondiOrderGuardError(expected.askId, reason);
   };
 
   if (data.marketplace !== 'gondi') fail('not served as a Gondi listing');
@@ -66,7 +68,7 @@ export function assertGondiSeaportOrder(data: GondiBuyData, expected: GondiOrder
 
   if (offerer === ZERO_ADDRESS) fail('offerer missing');
   if (params.zone !== ZERO_ADDRESS || params.zoneHash !== ZERO_BYTES32) fail('zone must be 0');
-  if (params.conduitKey !== ZERO_BYTES32) fail('conduitKey must be 0');
+  if (!GONDI_CONDUIT_KEYS.includes(params.conduitKey)) fail('conduitKey must be 0 or the OpenSea conduit key');
   if (params.orderType !== 0 && params.orderType !== 1) fail('orderType must be FULL_OPEN or PARTIAL_OPEN');
   if (params.startTime > expected.nowSeconds) fail('the order is not active yet');
   if (params.endTime <= expected.nowSeconds) fail('the order has expired');
@@ -132,7 +134,8 @@ export function assertGondiSeaportOrder(data: GondiBuyData, expected: GondiOrder
     || decimal(shown.amount) !== quantity
     || decimal(shown.itemType) !== BigInt(item.itemType)) fail('expectedItem does not match the order');
 
-  if (!SIGNATURE_65_RE.test(advanced.signature)) fail('signature must be 65 bytes');
+  const signatureBytes = (advanced.signature.length - 2) / 2;
+  if (signatureBytes !== 65 && !isBulkSignatureLength(signatureBytes)) fail('signature must be 65 bytes or a bulk signature');
   if (advanced.extraData !== '0x') fail('zone-0 orders carry no extraData');
 
   const fill = record(data.orderData)!;

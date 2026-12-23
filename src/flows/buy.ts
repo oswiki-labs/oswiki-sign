@@ -7,7 +7,7 @@ import { ApiError } from '../api.js';
 import { native, wrapped } from '../format.js';
 import { bpsLabel, Card, feeValue, feeWarnings, shortHex, type CardPreview } from '../format-card.js';
 import { assertOswikiSeaportOrder, filledOrders, orderHashFromAskId, OswikiOrderGuardError, revertMessage, type FilledOrder } from '../seaport/fulfill.js';
-import { assertGondiSeaportOrder } from '../seaport/gondi-buy.js';
+import { assertGondiSeaportOrder, GondiOrderGuardError } from '../seaport/gondi-buy.js';
 import { readSeaportCounter } from '../seaport/listing.js';
 import { assertOpenSeaSeaportOrder } from '../seaport/opensea-buy.js';
 import { hashOrderComponents } from '../seaport/sign.js';
@@ -111,7 +111,7 @@ export async function loadOrder(ctx: Ctx, chainId: SupportedChainId, askId: stri
   if (marketplace === 'opensea') {
     guarded = { ...assertOpenSeaSeaportOrder(data, nft()), currency: 'native', fees: null };
   } else if (marketplace === 'gondi') {
-    const gondi = assertGondiSeaportOrder(data, { ...nft(), chainId });
+    const gondi = assertGondiSeaportOrder(data, { ...nft(), askId, chainId });
     guarded = { order: gondi.order, value: gondi.costWei, currency: gondi.currency, fees: { sellerWei: gondi.sellerWei, gondiFeeWei: gondi.gondiFeeWei, otherFeesWei: gondi.otherFeesWei } };
   } else {
     if (data.marketplace !== undefined && data.marketplace !== 'oswiki') throw new OswikiOrderGuardError('not served as an OSWiki listing');
@@ -138,6 +138,23 @@ export async function loadOrder(ctx: Ctx, chainId: SupportedChainId, askId: stri
     order: guarded.order,
     fees: guarded.fees,
   };
+}
+
+/** All refused Gondi listings of one purchase together, so a collection buy can leave them out in one go. */
+export class RefusedGondiListingsError extends Error {
+  constructor(readonly refused: GondiOrderGuardError[]) {
+    super(refused.map(err => err.message).join(' '));
+    this.name = 'RefusedGondiListingsError';
+  }
+}
+
+async function loadOrders(ctx: Ctx, chainId: SupportedChainId, askIds: string[]): Promise<LoadedOrder[]> {
+  const results = await Promise.allSettled(askIds.map(askId => loadOrder(ctx, chainId, askId)));
+  const failures = results.flatMap(result => (result.status === 'rejected' ? [result.reason as unknown] : []));
+  const refused = failures.filter((err): err is GondiOrderGuardError => err instanceof GondiOrderGuardError);
+  if (refused.length > 0) throw new RefusedGondiListingsError(refused);
+  if (failures.length > 0) throw failures[0];
+  return results.flatMap(result => (result.status === 'fulfilled' ? [result.value] : []));
 }
 
 function encodeBuy(orders: SeaportAdvancedOrder[], recipient: Address): Hex {
@@ -172,7 +189,7 @@ export async function previewBuy(ctx: Ctx, input: { chainId: number; askIds: str
   const hashes = askIds.map(orderHashFromAskId);
   if (new Set(hashes).size !== hashes.length) throw new GuardError('The same order is listed twice. Nothing was sent.');
 
-  const loaded = await Promise.all(askIds.map(askId => loadOrder(ctx, chainId, askId)));
+  const loaded = await loadOrders(ctx, chainId, askIds);
   for (const entry of loaded) assertCollectionAllowed(ctx.config, entry.contract);
   const { nativeWei, wrappedWei, total } = totals(loaded);
   assertMaxBuy(ctx.config, chainId, total, 'This purchase');

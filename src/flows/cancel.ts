@@ -5,7 +5,7 @@ import { SEAPORT_ADDRESS, type SupportedChainId } from '../constants.js';
 import { native, trimAmount, wrapped } from '../format.js';
 import { Card, feeValue, feeWarnings, shortHex, type CardPreview } from '../format-card.js';
 import { cancelledOrderHashes } from '../seaport/fulfill.js';
-import { chunkCancels, encodeSeaportCancel, prepareListingCancels, prepareSeaportCancel, type SeaportCancelTarget } from '../seaport/cancel.js';
+import { chunkCancels, encodeSeaportCancel, prepareLinkedCancels, prepareSeaportCancel, type SeaportCancelTarget } from '../seaport/cancel.js';
 import { pickOrderComponents, SEAPORT_ITEM_TYPE, type OrderComponents } from '../seaport/order.js';
 import { hashOrderComponents } from '../seaport/sign.js';
 import { chainOf, GuardError, me, ORDER_ID_RE, type Ctx } from './common.js';
@@ -50,16 +50,17 @@ export async function previewCancel(ctx: Ctx, input: { chainId: number; askIds?:
   const [asks, bids] = await Promise.all([
     Promise.all(askIds.map(async (id) => {
       const stored = await ctx.api.askComponents(chainId, id);
-      return prepareListingCancels(id, stored.components, stored.twin, offerer);
+      return prepareLinkedCancels(id, stored.components, stored.twin, offerer);
     })),
     Promise.all(bidIds.map(async (id) => {
       const stored = await ctx.api.bidComponents(chainId, id);
-      return [prepareSeaportCancel(id, stored.components, offerer)];
+      return prepareLinkedCancels(id, stored.components, stored.twin, offerer);
     })),
   ]);
   const targets = [...asks.flat(), ...bids.flat(), ...direct];
   const chunks = chunkCancels(targets);
   const twins = targets.filter(target => target.twinOf);
+  const unresolved = targets.filter(target => target.twinUnresolved);
   const client = ctx.chains.client(chainId);
   const estimates = await Promise.all(chunks.map(chunk => client.estimateGas({ account: ctx.account.address, to: SEAPORT_ADDRESS, data: encodeSeaportCancel(chunk.map(target => target.components)), value: 0n }).catch(() => undefined)));
   const fee = await networkFee(ctx.chains, chainId, chunks.map((chunk, i) => ({ shape: { kind: 'cancel', orders: chunk.length }, estimate: estimates[i] })));
@@ -69,21 +70,25 @@ export async function previewCancel(ctx: Ctx, input: { chainId: number; askIds?:
   const names = new Map(await Promise.all(contracts.map(async contract => [contract, await ctx.api.collection(chainId, contract).then(info => info.name || null, () => null)] as const)));
   const directIds = new Set(direct.map(target => target.id));
   const card = new Card('cancel', chainId);
+  const describe = (target: SeaportCancelTarget) => describeOrder(target.components, chainId, contract => names.get(contract) || shortHex(contract));
   for (const target of targets) {
-    const what = describeOrder(target.components, chainId, contract => names.get(contract) || shortHex(contract));
-    if (target.twinOf) card.row('and its linked OpenSea listing', what.price ?? '', 2);
+    const what = describe(target);
+    if (target.twinOf) card.row(`and its linked OpenSea ${isListing(target.components) ? 'listing' : 'offer'}`, what.price ?? '', 2);
     else if (directIds.has(target.id)) card.row(`Your signed order the API did not accept: ${what.label}`, what.price ?? '');
     else card.row(`Your ${what.label}`, what.price ?? '');
   }
-  card.text('Cancelled on-chain for good: these orders can never be filled again.')
-    .rule()
+  if (unresolved.length === 0) card.text('Cancelled on-chain for good: these orders can never be filled again.');
+  else card.text(`Cancelled on-chain for good, but NOT ${unresolved.length === 1 ? 'this OpenSea copy' : 'these OpenSea copies'}:`);
+  for (const target of unresolved) card.warn(`The OpenSea copy of your ${describe(target).label} stays live: its order data could not be verified, so it can still be filled on OpenSea until it expires. Cancel it on OpenSea.`);
+  card.rule()
     .row('Transactions', String(chunks.length))
     .row('Network fee', feeValue(fee, chainId));
   for (const warning of feeWarnings(fee)) card.warn(warning);
   card.details([`Seaport ${shortHex(SEAPORT_ADDRESS)}`, ...targets.filter(target => !target.twinOf).slice(0, 3).map(target => shortHex(target.id)), targets.filter(target => !target.twinOf).length > 3 ? `+${targets.filter(target => !target.twinOf).length - 3} more` : null]);
   const note = [
     `Cancelling ${askIds.length} listing(s) and ${bidIds.length} offer(s)${direct.length > 0 ? ` and ${direct.length} signed order(s) the API did not accept` : ''} via Seaport ${SEAPORT_ADDRESS}: ${targets.filter(target => !target.twinOf).map(target => target.id).join(', ')}.`,
-    twins.length > 0 ? `Also cancels ${twins.length} linked OpenSea listing(s): ${twins.map(target => target.id).join(', ')}.` : '',
+    twins.length > 0 ? `Also cancels ${twins.length} linked OpenSea order(s): ${twins.map(target => target.id).join(', ')}.` : '',
+    unresolved.length > 0 ? `NOT cancelled: the live OpenSea copy of ${unresolved.map(target => target.id).join(', ')}. Tell the user it can still be filled on OpenSea and has to be cancelled there.` : '',
     fee.text,
   ].filter(Boolean);
   return { text: card.render(), plan, note };
@@ -96,13 +101,16 @@ function nftOf(order: OrderComponents): { token: string; identifier: bigint; ite
   return { token: item.token.toLowerCase(), identifier: item.identifierOrCriteria, itemType: item.itemType };
 }
 
+function isListing(order: OrderComponents): boolean {
+  return (order.offer[0]?.itemType ?? 0) >= SEAPORT_ITEM_TYPE.ERC721;
+}
+
 /** Plain words for one of the wallet's own orders: "listing of X #1 at 1 ETH", "offer on X #1 at 0.5 WETH". */
 function describeOrder(order: OrderComponents, chainId: number, nameOf: (contract: string) => string): { label: string; price: string | null } {
   const nft = nftOf(order);
   const offered = order.offer[0];
   if (!nft) return { label: 'order', price: null };
-  const isListing = !!offered && offered.itemType >= SEAPORT_ITEM_TYPE.ERC721;
-  if (isListing) {
+  if (isListing(order)) {
     const total = order.consideration.reduce((sum, item) => sum + item.startAmount, 0n);
     const price = order.consideration.every(item => item.itemType === SEAPORT_ITEM_TYPE.NATIVE) ? native(total, chainId) : `${trimAmount(total)} (token)`;
     return { label: `listing of ${nameOf(nft.token)} #${nft.identifier}`, price };
@@ -128,5 +136,6 @@ export async function executeCancel(ctx: Ctx, plan: CancelPlan, commit: () => vo
     lines.push(`Transaction ${sent.hash} confirmed.`);
     for (const target of chunk) lines.push(`- ${target.id}: ${cancelled.has(target.orderHash) ? 'cancelled' : 'NOT cancelled'}`);
   }
+  for (const target of plan.targets.filter(entry => entry.twinUnresolved)) lines.push(`- OpenSea copy of ${target.id}: NOT cancelled, it can still be filled on OpenSea until it expires. Cancel it on OpenSea.`);
   return lines.join('\n');
 }

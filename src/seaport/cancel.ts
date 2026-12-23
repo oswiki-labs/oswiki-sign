@@ -2,7 +2,7 @@ import { encodeFunctionData, type Hex } from 'viem';
 
 import { SEAPORT_CANCEL_ABI, withDomainTag } from '../abi.js';
 import { orderHashFromAskId } from './fulfill.js';
-import { crossListingComponents } from './opensea.js';
+import { crossListingComponents, isLiveTwin, type LinkedOpenSeaOrder } from './opensea.js';
 import { pickOrderComponents, type OrderComponents } from './order.js';
 import { hashOrderComponents } from './sign.js';
 
@@ -12,8 +12,10 @@ export interface SeaportCancelTarget {
   id: string;
   orderHash: Hex;
   components: OrderComponents;
-  /** Set on a linked OpenSea order, cancelled together with its OSWiki listing. */
+  /** Set on a linked OpenSea order, cancelled together with its OSWiki order. */
   twinOf?: string;
+  /** Its linked OpenSea order is live but does not rebuild, so this cancel leaves it fillable on OpenSea. */
+  twinUnresolved?: true;
 }
 
 /** The rebuilt struct hash must equal the id: cancelling anything else costs gas and leaves the real order live. */
@@ -25,15 +27,12 @@ export function prepareSeaportCancel(id: string, orderData: Record<string, unkno
   return { id, orderHash, components };
 }
 
-export function prepareListingCancels(
-  id: string,
-  orderData: Record<string, unknown> | null | undefined,
-  twin: { orderHash?: unknown; parameters?: unknown; status?: unknown } | null | undefined,
-  offerer: string,
-): SeaportCancelTarget[] {
+/** An OSWiki listing or offer plus its linked OpenSea order, which must not outlive it. */
+export function prepareLinkedCancels(id: string, orderData: Record<string, unknown> | null | undefined, twin: LinkedOpenSeaOrder | null | undefined, offerer: string): SeaportCancelTarget[] {
   const target = prepareSeaportCancel(id, orderData, offerer);
   const linked = crossListingComponents(twin, offerer);
-  return linked ? [target, { id: `opensea-${linked.orderHash}`, orderHash: linked.orderHash, components: linked.components, twinOf: id }] : [target];
+  if (linked) return [target, { id: `opensea-${linked.orderHash}`, orderHash: linked.orderHash, components: linked.components, twinOf: id }];
+  return [isLiveTwin(twin) ? { ...target, twinUnresolved: true } : target];
 }
 
 export function encodeSeaportCancel(orders: OrderComponents[]): Hex {

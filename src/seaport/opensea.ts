@@ -250,12 +250,19 @@ export function assertOpenSeaTwin(twin: OrderComponents, oswiki: OrderComponents
   return { total, seller: seller!.startAmount, fees };
 }
 
-/** The linked OpenSea order to cancel with its OSWiki listing, or null when it doesn't check out. */
-export function crossListingComponents(
-  twin: { orderHash?: unknown; parameters?: unknown; status?: unknown } | null | undefined,
-  offerer: string,
-): { orderHash: Hex; components: OrderComponents } | null {
-  if (!twin || (twin.status !== undefined && twin.status !== 'queued' && twin.status !== 'posted')) return null;
+export interface LinkedOpenSeaOrder {
+  orderHash?: unknown;
+  parameters?: unknown;
+  status?: unknown;
+}
+
+export function isLiveTwin(twin: LinkedOpenSeaOrder | null | undefined): twin is LinkedOpenSeaOrder {
+  return !!twin && (twin.status === undefined || twin.status === 'queued' || twin.status === 'posted');
+}
+
+/** The linked OpenSea order to cancel with its OSWiki order, or null when there is none or it doesn't check out. */
+export function crossListingComponents(twin: LinkedOpenSeaOrder | null | undefined, offerer: string): { orderHash: Hex; components: OrderComponents } | null {
+  if (!isLiveTwin(twin)) return null;
   try {
     const components = pickOrderComponents(twin.parameters as Record<string, unknown>);
     if (components.offerer !== offerer.toLowerCase()) return null;
