@@ -30,10 +30,13 @@ export function prepareSeaportCancel(id: string, orderData: Record<string, unkno
 /** An OSWiki listing or offer plus its linked OpenSea order, which must not outlive it. */
 export function prepareLinkedCancels(id: string, orderData: Record<string, unknown> | null | undefined, twin: LinkedOpenSeaOrder | null | undefined, offerer: string): SeaportCancelTarget[] {
   const target = prepareSeaportCancel(id, orderData, offerer);
-  const linked = crossListingComponents(twin, offerer);
+  const linked = crossListingComponents(twin, target.components);
   if (linked) return [target, { id: `opensea-${linked.orderHash}`, orderHash: linked.orderHash, components: linked.components, twinOf: id }];
   return [isLiveTwin(twin) ? { ...target, twinUnresolved: true } : target];
 }
+
+/** Said wherever a cancel leaves an OpenSea copy behind. */
+export const COPY_STAYS_LIVE = 'it can still be filled on OpenSea until it expires. Cancel it on OpenSea.';
 
 export function encodeSeaportCancel(orders: OrderComponents[]): Hex {
   return withDomainTag(encodeFunctionData({ abi: SEAPORT_CANCEL_ABI, functionName: 'cancel', args: [orders] }));

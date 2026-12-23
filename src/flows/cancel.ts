@@ -5,7 +5,7 @@ import { SEAPORT_ADDRESS, type SupportedChainId } from '../constants.js';
 import { native, trimAmount, wrapped } from '../format.js';
 import { Card, feeValue, feeWarnings, shortHex, type CardPreview } from '../format-card.js';
 import { cancelledOrderHashes } from '../seaport/fulfill.js';
-import { chunkCancels, encodeSeaportCancel, prepareLinkedCancels, prepareSeaportCancel, type SeaportCancelTarget } from '../seaport/cancel.js';
+import { chunkCancels, COPY_STAYS_LIVE, encodeSeaportCancel, prepareLinkedCancels, prepareSeaportCancel, type SeaportCancelTarget } from '../seaport/cancel.js';
 import { pickOrderComponents, SEAPORT_ITEM_TYPE, type OrderComponents } from '../seaport/order.js';
 import { hashOrderComponents } from '../seaport/sign.js';
 import { chainOf, GuardError, me, ORDER_ID_RE, type Ctx } from './common.js';
@@ -79,7 +79,7 @@ export async function previewCancel(ctx: Ctx, input: { chainId: number; askIds?:
   }
   if (unresolved.length === 0) card.text('Cancelled on-chain for good: these orders can never be filled again.');
   else card.text(`Cancelled on-chain for good, but NOT ${unresolved.length === 1 ? 'this OpenSea copy' : 'these OpenSea copies'}:`);
-  for (const target of unresolved) card.warn(`The OpenSea copy of your ${describe(target).label} stays live: its order data could not be verified, so it can still be filled on OpenSea until it expires. Cancel it on OpenSea.`);
+  for (const target of unresolved) card.warn(`The OpenSea copy of your ${describe(target).label} stays live: its order data could not be verified, so ${COPY_STAYS_LIVE}`);
   card.rule()
     .row('Transactions', String(chunks.length))
     .row('Network fee', feeValue(fee, chainId));
@@ -136,6 +136,6 @@ export async function executeCancel(ctx: Ctx, plan: CancelPlan, commit: () => vo
     lines.push(`Transaction ${sent.hash} confirmed.`);
     for (const target of chunk) lines.push(`- ${target.id}: ${cancelled.has(target.orderHash) ? 'cancelled' : 'NOT cancelled'}`);
   }
-  for (const target of plan.targets.filter(entry => entry.twinUnresolved)) lines.push(`- OpenSea copy of ${target.id}: NOT cancelled, it can still be filled on OpenSea until it expires. Cancel it on OpenSea.`);
+  for (const target of plan.targets.filter(entry => entry.twinUnresolved)) lines.push(`- OpenSea copy of ${target.id}: NOT cancelled, ${COPY_STAYS_LIVE}`);
   return lines.join('\n');
 }

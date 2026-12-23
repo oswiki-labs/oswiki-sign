@@ -26,6 +26,8 @@ const listing = buildListingOrder({ offerer: TEST_ADDRESS, token: COLLECTION, to
 
 const bidId = `oswiki-${hashOrderComponents(offer)}`;
 const askId = `oswiki-${hashOrderComponents(listing)}`;
+/** Another live offer of the same wallet, which the API must not be able to pass off as the copy. */
+const otherOffer: OrderComponents = { ...offerCopy, consideration: [{ ...offerCopy.consideration[0]!, identifierOrCriteria: 4n }, offerCopy.consideration[1]!] };
 const copyHash = hashOrderComponents(offerCopy);
 const copy = (overrides: Record<string, unknown> = {}) => ({ orderHash: copyHash, status: 'posted', parameters: serializeOrderComponents(offerCopy), ...overrides });
 
@@ -65,6 +67,15 @@ describe('cancelling an offer with an OpenSea copy', () => {
     expect(h.ctx.state.cancelsToday()).toBe(1);
   });
 
+  it('cancels a copy in a state it does not know', async () => {
+    const h = harness();
+    for (const status of ['retrying', null, undefined]) {
+      setup(h, copy({ status }));
+      const preview = await h.call('preview_cancel', { chainId: 1, bidIds: [bidId] });
+      expect(preview.text).toContain(`Also cancels 1 linked OpenSea order(s): opensea-${copyHash}.`);
+    }
+  });
+
   it('reports a copy the transaction did not cancel', async () => {
     const h = harness({ logsFor: () => cancelLogs([hashOrderComponents(offer)], TEST_ADDRESS) });
     setup(h, copy({ status: 'queued' }));
@@ -78,6 +89,7 @@ describe('cancelling an offer with an OpenSea copy', () => {
     ['no order data', copy({ parameters: null })],
     ['unreadable order data', copy({ parameters: { ...serializeOrderComponents(offerCopy), salt: 'x' } })],
     ['another wallet', copy({ parameters: { ...serializeOrderComponents(offerCopy), offerer: OTHER_SELLER } })],
+    ['an order for another token', { orderHash: hashOrderComponents(otherOffer), status: 'posted', parameters: serializeOrderComponents(otherOffer) }],
   ])('warns about a live copy it cannot rebuild (%s) and still cancels the offer', async (_name, opensea) => {
     const h = harness({ logsFor: () => cancelLogs([hashOrderComponents(offer)], TEST_ADDRESS) });
     setup(h, opensea);

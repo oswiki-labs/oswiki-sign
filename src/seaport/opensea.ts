@@ -4,7 +4,7 @@ import type { Address, Hex } from 'viem';
 
 import { APECHAIN_ID, MAINNET_ID, OPENSEA_CONDUIT_KEY, OPENSEA_FEE_RECIPIENT, SEAPORT_ADDRESS, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
 import type { OpenSeaListingTerms } from './listing.js';
-import { pickOrderComponents, SEAPORT_ITEM_TYPE, type OrderComponents, type SeaportConsiderationItem } from './order.js';
+import { pickOrderComponents, SEAPORT_ITEM_TYPE, type OrderComponents, type SeaportConsiderationItem, type SeaportOfferItem } from './order.js';
 import { hashOrderComponents } from './sign.js';
 
 export const OPENSEA_ORDER_TYPE = { PARTIAL_OPEN: 1, PARTIAL_RESTRICTED: 3 } as const;
@@ -256,16 +256,28 @@ export interface LinkedOpenSeaOrder {
   status?: unknown;
 }
 
+/** Anything but a copy the API says never got there counts as live, so a state we do not know is never passed over. */
 export function isLiveTwin(twin: LinkedOpenSeaOrder | null | undefined): twin is LinkedOpenSeaOrder {
-  return !!twin && (twin.status === undefined || twin.status === 'queued' || twin.status === 'posted');
+  return !!twin && twin.status !== 'failed';
+}
+
+/** A copy sells or bids on exactly what its OSWiki order does; the API naming another order of this wallet is not one. */
+function mirrorsOrder(copy: OrderComponents, order: OrderComponents): boolean {
+  const sameItem = (a: SeaportOfferItem | undefined, b: SeaportOfferItem | undefined): boolean =>
+    !!a && !!b && a.itemType === b.itemType && a.token.toLowerCase() === b.token.toLowerCase() && a.identifierOrCriteria === b.identifierOrCriteria;
+  const [offered, original] = [copy.offer[0], order.offer[0]];
+  if (copy.offer.length !== 1 || order.offer.length !== 1 || !sameItem(offered, original)) return false;
+  if (original!.itemType >= SEAPORT_ITEM_TYPE.ERC721) return offered!.startAmount === original!.startAmount;
+  const [wanted, asked] = [copy.consideration[0], order.consideration[0]];
+  return sameItem(wanted, asked) && wanted!.startAmount === asked!.startAmount;
 }
 
 /** The linked OpenSea order to cancel with its OSWiki order, or null when there is none or it doesn't check out. */
-export function crossListingComponents(twin: LinkedOpenSeaOrder | null | undefined, offerer: string): { orderHash: Hex; components: OrderComponents } | null {
+export function crossListingComponents(twin: LinkedOpenSeaOrder | null | undefined, order: OrderComponents): { orderHash: Hex; components: OrderComponents } | null {
   if (!isLiveTwin(twin)) return null;
   try {
     const components = pickOrderComponents(twin.parameters as Record<string, unknown>);
-    if (components.offerer !== offerer.toLowerCase()) return null;
+    if (components.offerer !== order.offerer || !mirrorsOrder(components, order)) return null;
     const orderHash = hashOrderComponents(components);
     if (typeof twin.orderHash !== 'string' || orderHash !== twin.orderHash.toLowerCase()) return null;
     return { orderHash, components };

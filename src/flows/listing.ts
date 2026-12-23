@@ -6,7 +6,7 @@ import { getOswikiFeeRecipient, OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SE
 import { native, parsePositiveAmount } from '../format.js';
 import { bpsLabel, Card, inDays, percentLabel, shortHex, type CardPreview } from '../format-card.js';
 import { cancelledOrderHashes } from '../seaport/fulfill.js';
-import { chunkCancels, encodeSeaportCancel, prepareLinkedCancels, type SeaportCancelTarget } from '../seaport/cancel.js';
+import { chunkCancels, COPY_STAYS_LIVE, encodeSeaportCancel, prepareLinkedCancels, type SeaportCancelTarget } from '../seaport/cancel.js';
 import {
   assertSeaportRequirements,
   checkRoyaltyCap,
@@ -307,6 +307,10 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
       const existingTotal = orderTotal(main.components);
       if (existingTotal >= item.unitPriceWei * item.quantity) continue;
       cancels.push(...verified);
+      if (main.twinUnresolved) {
+        notes.push(`The OpenSea copy of your cheaper listing of ${name} #${item.tokenId} stays live: its order data could not be verified, so ${COPY_STAYS_LIVE}`);
+        aiNotes.push(`NOT cancelled: the live OpenSea copy of ${listing.id}, cheaper than this listing. Tell the user it can still be filled on OpenSea and has to be cancelled there.`);
+      }
       cancelLines.push([
         [`your listing of ${name} #${item.tokenId}`, native(existingTotal, chainId)],
         ...verified.slice(1).map((twin): [string, string] => ['and its linked OpenSea listing', native(orderTotal(twin.components), chainId)]),
@@ -378,6 +382,10 @@ export async function executeListing(ctx: Ctx, plan: ListingPlan, commit: () => 
         throw new Error(`The cancel transaction ${sent.hash} did not cancel ${missed.map(target => target.id).join(', ')}, so nothing new was listed.`);
       }
       log.push(`Cancelled ${chunk.filter(target => !target.twinOf).length} cheaper listing(s) (tx ${sent.hash}).`);
+      for (const target of chunk) {
+        if (target.twinUnresolved) log.push(`OpenSea copy of ${target.id}: NOT cancelled, ${COPY_STAYS_LIVE}`);
+        else if (target.twinOf && !cancelled.has(target.orderHash)) log.push(`${target.id}: NOT cancelled, ${COPY_STAYS_LIVE}`);
+      }
     }
 
     const twinOrders = plan.twins.filter((twin): twin is OrderComponents => twin !== null);

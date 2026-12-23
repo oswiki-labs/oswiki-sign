@@ -141,6 +141,32 @@ describe('preview_listing + execute', () => {
     expect(h.chain.sent).toHaveLength(1);
     expect(h.chain.sent[0]!.to).toBe(SEAPORT_ADDRESS);
     expect(result.text).toContain('Cancelled 1 cheaper listing');
+    expect(result.text).not.toContain('OpenSea');
+  });
+
+  it('says so when the OpenSea copy of a cheaper listing stays live, on the card and after listing', async () => {
+    const cheap = buildListingOrder({ offerer: TEST_ADDRESS, token: COLLECTION, tokenId: '7', isErc1155: false, unitPriceWei: ETH / 2n, feeBps: 100, feeRecipient: MAINNET_FEE_RECIPIENT, counter: 0n, durationSeconds: 86400, nowSeconds: NOW / 1000 - 1000 });
+    const cheapHash = hashOrderComponents(cheap);
+    const cheapCopy = { ...cheap, salt: cheap.salt + 1n };
+    const copyHash = hashOrderComponents(cheapCopy);
+    const h = harness({ logsFor: tx => (tx.to === SEAPORT_ADDRESS ? cancelLogs([cheapHash], TEST_ADDRESS) : []) });
+    setupListing(h);
+    h.chain.approvals.add(COLLECTION);
+    h.api.routes.set('GET /v1/listings', () => [{ askId: `oswiki-${cheapHash}`, contract: { address: COLLECTION }, tokenId: '7', maker: TEST_ADDRESS, price: { amount: { decimal: 0.5 } } }]);
+    const relist = async (opensea: unknown) => {
+      h.api.routes.set(`GET /v1/orders/asks/oswiki-${cheapHash}/components`, () => ({ orderHash: cheapHash, parameters: serializeOrderComponents(cheap), opensea }));
+      const preview = await h.call('preview_listing', listArgs('2'));
+      return { card: flat(preview.text), result: await h.call('execute', { confirmId: confirmIdOf(preview.text) }) };
+    };
+
+    const unread = await relist({ orderHash: copyHash, status: 'posted', parameters: null });
+    expect(unread.card).toContain('⚠ The OpenSea copy of your cheaper listing of Otherdeed Expanded #7 stays live: its order data could not be verified, so it can still be filled on OpenSea until it expires. Cancel it on OpenSea.');
+    expect(unread.card).toContain(`NOT cancelled: the live OpenSea copy of oswiki-${cheapHash}`);
+    expect(unread.result.text).toContain(`OpenSea copy of oswiki-${cheapHash}: NOT cancelled`);
+
+    const missed = await relist({ orderHash: copyHash, status: 'posted', parameters: serializeOrderComponents(cheapCopy) });
+    expect(missed.card).toContain(`and its OpenSea twin opensea-${copyHash}`);
+    expect(missed.result.text).toContain(`opensea-${copyHash}: NOT cancelled`);
   });
 });
 
