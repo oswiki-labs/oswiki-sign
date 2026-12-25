@@ -25,7 +25,7 @@ import {
   usesSignedZone,
   verifyListingRoyalty,
 } from '../seaport/listing.js';
-import { applyOpenSeaMarkup, assertOpenSeaTwin, assertTwinCreatorFees, buildOpenSeaOrder, openSeaAllowedPrice, OpenSeaTwinError, usableOpenSeaTerms, type TwinRoyalty } from '../seaport/opensea.js';
+import { applyOpenSeaMarkup, assertOpenSeaTwin, assertTwinCreatorFees, buildOpenSeaOrder, openSeaAllowedPrice, OpenSeaTwinError, sellerLeg, usableOpenSeaTerms, type TwinRoyalty } from '../seaport/opensea.js';
 import { buildListingOrder, computeSeaportAmounts, SEAPORT_ITEM_TYPE, SEAPORT_ORDER_TYPE, serializeOrderComponents, type OrderComponents } from '../seaport/order.js';
 import { signSeaportBulkOrders, signSeaportOrder, type SignedSeaportOrder } from '../seaport/sign.js';
 import { zoneHeader, zoneLabel } from '../seaport/zone.js';
@@ -164,7 +164,7 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
   ]);
   const erc1155 = new Map(contracts.map((contract, i) => [contract, standards[i]!]));
   const refsBy = new Map<string, CollectionReferences>(contracts.map((contract, i) => [contract, references[i]!]));
-  for (const [contract, { info }] of refsBy) assertVerifiedOrTrusted(ctx.config, chainId, { address: contract, name: info?.name, verified: info?.verified });
+  for (const [contract, { info }] of refsBy) assertVerifiedOrTrusted(ctx.config, chainId, { address: contract, name: info?.name, verified: info?.verified, unanswered: ctx.api.profileUnanswered(chainId, contract) });
 
   const items = parsed.map(item => {
     const isErc1155 = erc1155.get(item.contract)!;
@@ -470,7 +470,9 @@ function describeTwin(card: Card, aiNotes: string[], twin: OrderComponents, oswi
     if (fee.kind === 'creator' && !onchainRoyalty) card.warn(`Creator fee ${UNVERIFIED_ROYALTY_LABEL}.`, 4);
   }
   card.row('You receive there', native(summary.seller, chainId), 4);
-  if (unit > openSeaAllowedPrice(askedUnit, oswikiUnit)) card.text(`(raised from ${native(askedUnit * quantity, chainId)} so the OpenSea payout is not below the OSWiki one)`, 4);
+  const less = sellerLeg(oswiki) - summary.seller;
+  if (less > 0n) card.text(`(${native(less, chainId, 18)} less than on OSWiki: the nearest price OpenSea accepts)`, 4);
+  if (unit > openSeaAllowedPrice(askedUnit, oswikiUnit)) card.text(`(raised from ${native(askedUnit * quantity, chainId)} so the OpenSea payout is close to the OSWiki one)`, 4);
   else if (unit !== askedUnit) card.text(`(OpenSea takes at most four significant digits, so ${native(askedUnit, chainId, 18)}${quantity > 1n ? ' each' : ''} became ${native(unit, chainId, 18)})`, 4);
   if (twin.zone !== ZERO_ADDRESS) card.text(`OpenSea signed zone ${shortHex(twin.zone)}`, 4);
   aiNotes.push(`OpenSea twin: ${twin.zone === ZERO_ADDRESS ? 'open zone' : `OpenSea signed zone ${twin.zone}`}; fees ${summary.fees.map(fee => `${fee.kind} ${native(fee.amount, chainId)} to ${fee.recipient}`).join(', ') || 'none'}.`);

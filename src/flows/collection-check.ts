@@ -11,10 +11,13 @@ export function cleanName(value: unknown): string {
   return sanitizeServerText(value, 80).replace(/["`<>]/g, '\'');
 }
 
-/** With confirmation off nobody reviews the card, so a trade touches only a verified collection or one on OSWIKI_TRUSTED_COLLECTIONS, whichever argument named its contract. */
-export function assertVerifiedOrTrusted(config: Config, chainId: SupportedChainId, collection: { address: string; name?: string | null; verified?: boolean | null }): void {
+/**
+ * With confirmation off nobody reviews the card, so a trade touches only a verified collection or one on OSWIKI_TRUSTED_COLLECTIONS, whichever argument named its contract.
+ * A profile the API did not answer for (`unanswered`) holds no trade back: an OSWiki outage is not a verdict on the collection.
+ */
+export function assertVerifiedOrTrusted(config: Config, chainId: SupportedChainId, collection: { address: string; name?: string | null; verified?: boolean | null; unanswered?: boolean }): void {
   const address = collection.address.toLowerCase();
-  if (config.confirmMode !== 'off' || collection.verified === true || config.trustedCollections?.has(address) === true) return;
+  if (config.confirmMode !== 'off' || collection.verified === true || collection.unanswered === true || config.trustedCollections?.has(address) === true) return;
   throw new GuardError(`${cleanName(collection.name) || shortHex(address)} is not verified. If the user trusts it, they can add it with update_limits trustedCollections (approved in oswiki-sign's dialog). Contract ${address} on ${chainLabel(chainId)}${collection.verified === false ? '' : ', verified status unknown'}; with confirmation off oswiki-sign trades only verified or trusted collections. Nothing was signed or sent.`);
 }
 

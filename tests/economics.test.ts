@@ -18,6 +18,7 @@ import {
   computeOpenSeaAmounts,
   OPENSEA_SIGNED_ZONE,
   openSeaAllowedPrice,
+  openSeaHalfStep,
   OpenSeaTwinError,
   openSeaTwinUnitPrice,
   usableOpenSeaTerms,
@@ -201,11 +202,19 @@ describe('H1: OpenSea twin economics', () => {
     expect(unit(1291500000000000000n, 200)).toBe(1317000000000000000n);
   });
 
-  it('raises a four-digit price by whole OpenSea steps when its payout would be below the OSWiki one', () => {
+  it('prices the copy at the OpenSea step nearest to the price that pays the OSWiki payout, never below the OSWiki price', () => {
     const terms = usableOpenSeaTerms(osTerms({ creatorFees: [{ recipient: ROYALTY_RECIPIENT, bps: 501 }] }), 1)!;
     const sellerUnit = ETH - ETH / 100n - ETH / 20n;
-    expect(computeOpenSeaAmounts({ unitPriceWei: ETH, quantity: 1n, terms, offerer: TEST_ADDRESS }).seller).toBeLessThan(sellerUnit);
-    expect(openSeaTwinUnitPrice(ETH, 0, sellerUnit, terms, TEST_ADDRESS)).toBe(1001n * ETH / 1000n);
+    const atOswikiPrice = computeOpenSeaAmounts({ unitPriceWei: ETH, quantity: 1n, terms, offerer: TEST_ADDRESS }).seller;
+    expect(atOswikiPrice).toBeLessThan(sellerUnit);
+    expect(sellerUnit - atOswikiPrice).toBeLessThanOrEqual(openSeaHalfStep(ETH));
+    expect(openSeaTwinUnitPrice(ETH, 0, sellerUnit, terms, TEST_ADDRESS)).toBe(ETH);
+    const wider = usableOpenSeaTerms(osTerms({ creatorFees: [{ recipient: ROYALTY_RECIPIENT, bps: 506 }] }), 1)!;
+    expect(openSeaTwinUnitPrice(ETH, 0, sellerUnit, wider, TEST_ADDRESS)).toBe(1001n * ETH / 1000n);
+    expect(openSeaTwinUnitPrice(ETH + 7n, 0, sellerUnit, terms, TEST_ADDRESS)).toBe(1001n * ETH / 1000n);
+    expect(openSeaHalfStep(ETH)).toBe(ETH / 2000n);
+    expect(openSeaHalfStep(9999n)).toBe(0n);
+    expect(openSeaHalfStep(0n)).toBe(0n);
     expect(openSeaTwinUnitPrice(ETH, 0, 2n * ETH, terms, TEST_ADDRESS)).toBe(2128n * ETH / 1000n);
     expect(() => openSeaTwinUnitPrice(ETH, 0, sellerUnit, { ...terms, feeBps: 10000 }, TEST_ADDRESS)).toThrow('OpenSea fees exceed the listing price');
   });
@@ -242,9 +251,17 @@ describe('H1: OpenSea twin economics', () => {
     const raised = harness();
     setupListing(raised, { opensea: osTerms({ creatorFees: [{ recipient: ROYALTY_RECIPIENT, bps: 501 }] }), floor: 1 });
     const dearer = await previewListing(raised.ctx, listArgs('1', { crossListOpenSea: true }));
-    expect(dearer.text).toMatch(/\n {2}Also on OpenSea at +1\.001 ETH\n/);
-    expect(flat(dearer.text)).toContain('(raised from 1 ETH so the OpenSea payout is not below the OSWiki one)');
-    expect(dearer.text).not.toContain('four significant digits');
+    expect(dearer.text).toMatch(/\n {2}Also on OpenSea at +1 ETH\n/);
+    expect(flat(dearer.text)).toContain('(0.0001 ETH less than on OSWiki: the nearest price OpenSea accepts)');
+    expect(dearer.text).not.toMatch(/four significant digits|raised from/);
+
+    const wider = harness();
+    setupListing(wider, { opensea: osTerms({ creatorFees: [{ recipient: ROYALTY_RECIPIENT, bps: 501 }] }), floor: 9 });
+    const raisedCard = await previewListing(wider.ctx, listArgs('9', { crossListOpenSea: true }));
+    expect(raisedCard.text).toMatch(/\n {2}Also on OpenSea at +9\.001 ETH\n/);
+    expect(flat(raisedCard.text)).toContain('(raised from 9 ETH so the OpenSea payout is close to the OSWiki one)');
+    expect(raisedCard.text).not.toContain('less than on OSWiki');
+    expect(raisedCard.text).not.toContain('four significant digits');
   });
 
   it('assertOpenSeaTwin refuses a tampered twin', () => {
@@ -256,6 +273,9 @@ describe('H1: OpenSea twin economics', () => {
     expect(() => assertOpenSeaTwin({ ...twin, consideration: [leg(TEST_ADDRESS, ETH / 2n), leg(OPENSEA_FEE_RECIPIENT, ETH / 2n)] }, order, royalty)).toThrow(OpenSeaTwinError);
     expect(() => assertOpenSeaTwin({ ...twin, zone: BEEF as Address }, order, royalty)).toThrow(/zone/);
     expect(() => assertOpenSeaTwin({ ...twin, endTime: twin.endTime + 1n }, order, royalty)).toThrow(/mirror/);
+    const short = (by: bigint) => twin.consideration.map((item, i) => (i === 0 ? { ...item, startAmount: item.startAmount - by, endAmount: item.endAmount - by } : item.recipient === OPENSEA_FEE_RECIPIENT ? { ...item, startAmount: item.startAmount + by, endAmount: item.endAmount + by } : item));
+    const total = twin.consideration.reduce((sum, item) => sum + item.startAmount, 0n);
+    expect(() => assertOpenSeaTwin({ ...twin, consideration: short(openSeaHalfStep(total) + 1n) }, order, royalty)).toThrow(/pay you less than the OSWiki listing/);
     const bigCreator = twin.consideration.map(item => (item.recipient === ROYALTY_RECIPIENT ? { ...item, startAmount: item.startAmount * 2n, endAmount: item.endAmount * 2n } : item));
     expect(() => assertOpenSeaTwin({ ...twin, consideration: bigCreator }, order, royalty)).toThrow(/creator fee/);
   });

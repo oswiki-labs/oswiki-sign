@@ -120,7 +120,7 @@ export async function previewOffer(ctx: Ctx, input: OfferInput): Promise<CardPre
     assertSafeReceiver(client, chainId, offerer, [contract], 'bidder'),
   ]);
   const collectionName = check.name === contract ? null : check.name;
-  assertVerifiedOrTrusted(ctx.config, chainId, { address: contract, name: collectionName, verified: check.verified });
+  assertVerifiedOrTrusted(ctx.config, chainId, { address: contract, name: collectionName, verified: check.verified, unanswered: ctx.api.profileUnanswered(chainId, contract) });
   const checked = assertOfferRequirements(requirements, { chainId, maker: offerer, items });
   const requirement = checked.items[0]!;
   if (requirement.isErc1155 !== isErc1155) throw new OfferRequirementsError('token standard mismatch');

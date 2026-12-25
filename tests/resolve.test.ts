@@ -363,6 +363,37 @@ describe('confirmation off trades only verified or trusted collections, whicheve
     expect(item.isError, item.text).toBe(false);
   });
 
+  it('holds no trade back for a profile the API did not answer for, and still refuses when the API answers that it knows no such collection', async () => {
+    const down = () => new Response(JSON.stringify({ success: false, message: 'Server Error' }), { status: 503 });
+    const h = offMode();
+    setupOffer(h);
+    h.api.routes.set(`GET /v1/collections/${COLLECTION}`, down);
+    const offer = await h.call('preview_offer', offerArgs);
+    expect(offer.isError, offer.text).toBe(false);
+    expect(offer.text).toMatch(/\n {2}profile unavailable · floor none\n/);
+    expect(flat(offer.text)).toContain('⚠ The collection profile could not be loaded, so its name, verified status and floor are unchecked.');
+    expect(h.ctx.api.profileUnanswered(1, COLLECTION)).toBe(true);
+    await expect(resolveCollection(h.ctx, 1, COLLECTION)).resolves.toMatchObject({ address: COLLECTION, verified: null });
+
+    h.api.routes.set(`GET /v1/collections/${COLLECTION}`, () => new Response(JSON.stringify({ success: false, message: 'Too Many Attempts.' }), { status: 429 }));
+    expect((await h.call('preview_offer', offerArgs)).text).toMatch(/^Error: 0x790b…8371 is not verified\./);
+    expect(h.ctx.api.profileUnanswered(1, COLLECTION)).toBe(false);
+
+    h.api.routes.set(`GET /v1/collections/${COLLECTION}`, down);
+    expect((await h.call('preview_offer', offerArgs)).isError).toBe(false);
+    h.api.routes.delete(`GET /v1/collections/${COLLECTION}`);
+    expect((await h.call('preview_offer', offerArgs)).text).toMatch(/^Error: 0x790b…8371 is not verified\./);
+    routeCollection(h, { verified: false });
+    expect((await h.call('preview_offer', offerArgs)).text).toMatch(refused);
+
+    const buyer = offMode();
+    setupBuy(buyer, []);
+    buyer.api.routes.set(`GET /v1/collections/${COLLECTION}`, down);
+    const buy = await buyer.call('preview_buy', buyArgs);
+    expect(buy.text).not.toMatch(/is not verified/);
+    expect(flat(buy.text)).toContain('collection profile could not be loaded');
+  });
+
   it('refuses buying askIds of an unverified collection, and takes a verified or trusted one', async () => {
     const h = offMode();
     setupBuy(h, []);

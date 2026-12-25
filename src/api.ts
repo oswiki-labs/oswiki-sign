@@ -394,15 +394,35 @@ export class ApiClient {
     return prices.length > 0 ? Math.min(...prices) : null;
   }
 
+  private readonly unanswered = new Set<string>();
+
+  /** Whether the last read of this collection's profile got no answer: the API was not reached or failed with a server error. A 404 or a rate limit is an answer. */
+  profileUnanswered(chainId: number, address: string): boolean {
+    return this.unanswered.has(`${chainId}:${address.toLowerCase()}`);
+  }
+
+  private async profile(chainId: number, reference: string): Promise<unknown> {
+    const key = `${chainId}:${reference}`;
+    try {
+      const raw = await this.request('GET', `/v1/collections/${encodeURIComponent(reference)}`, { chainId });
+      this.unanswered.delete(key);
+      return raw;
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === null || err.status >= 500)) this.unanswered.add(key);
+      else this.unanswered.delete(key);
+      throw err;
+    }
+  }
+
   async collection(chainId: number, address: string): Promise<CollectionInfo> {
-    return collectionInfo(asRecord(await this.request('GET', `/v1/collections/${address.toLowerCase()}`, { chainId })) ?? {}, address.toLowerCase());
+    return collectionInfo(asRecord(await this.profile(chainId, address.toLowerCase())) ?? {}, address.toLowerCase());
   }
 
   /** By slug or 0x address on this chain; null when the API knows no such collection. */
   async findCollection(chainId: number, reference: string): Promise<CollectionInfo | null> {
     let raw: unknown;
     try {
-      raw = await this.request('GET', `/v1/collections/${encodeURIComponent(reference.toLowerCase())}`, { chainId });
+      raw = await this.profile(chainId, reference.toLowerCase());
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) return null;
       throw err;

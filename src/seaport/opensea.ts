@@ -149,15 +149,19 @@ export function openSeaAllowedPrice(unitPriceWei: bigint, atLeastWei = 0n): bigi
   return nearest >= atLeastWei ? nearest : ((unitPriceWei + step - 1n) / step) * step;
 }
 
-/** The copy's unit price: the site's price (OSWiki price plus markup, as OpenSea accepts it), raised in allowed steps while the payout would be below `sellerUnitWei`. */
+/** Half of the step between two prices OpenSea accepts around `unitPriceWei`: the most a price rounded to the nearest one can lose. */
+export function openSeaHalfStep(unitPriceWei: bigint): bigint {
+  const digits = unitPriceWei.toString().length;
+  return unitPriceWei <= 0n || digits <= 4 ? 0n : 10n ** BigInt(digits - 4) / 2n;
+}
+
+/**
+ * The copy's unit price: the OSWiki price plus markup, or the price that pays `sellerUnitWei` when that is higher,
+ * as the nearest price OpenSea accepts and never below the OSWiki price. The payout can so be up to half a step under `sellerUnitWei`.
+ */
 export function openSeaTwinUnitPrice(oswikiUnitWei: bigint, markupBps: number, sellerUnitWei: bigint, terms: UsableOpenSeaTerms, offerer: string): bigint {
-  let price = openSeaAllowedPrice(applyOpenSeaMarkup(oswikiUnitWei, markupBps), oswikiUnitWei);
-  for (let i = 0; i < 8; i++) {
-    const needed = minimumOpenSeaUnitPrice(price, sellerUnitWei, terms, offerer);
-    if (needed === price) return price;
-    price = openSeaAllowedPrice(needed, needed);
-  }
-  throw new Error('Could not price the OpenSea listing');
+  const needed = minimumOpenSeaUnitPrice(applyOpenSeaMarkup(oswikiUnitWei, markupBps), sellerUnitWei, terms, offerer);
+  return openSeaAllowedPrice(needed, oswikiUnitWei);
 }
 
 export function generateOpenSeaSalt(randomBytes: (length: number) => Uint8Array = length => new Uint8Array(nodeRandomBytes(length))): bigint {
@@ -168,7 +172,7 @@ export function generateOpenSeaSalt(randomBytes: (length: number) => Uint8Array 
   return salt;
 }
 
-function sellerLeg(order: OrderComponents): bigint {
+export function sellerLeg(order: OrderComponents): bigint {
   const first = order.consideration[0];
   return first && first.recipient === order.offerer.toLowerCase() ? first.startAmount : 0n;
 }
@@ -219,8 +223,8 @@ export interface TwinSummary {
 }
 
 /**
- * Last check before a twin is signed: it mirrors the OSWiki order, sits in a known zone, pays the
- * seller at least the OSWiki payout, and pays only OpenSea (<= 1%) and the verified royalty recipient.
+ * Last check before a twin is signed: it mirrors the OSWiki order, sits in a known zone, pays the seller
+ * the OSWiki payout less at most half an OpenSea price step, and pays only OpenSea (<= 1%) and the verified royalty recipient.
  */
 export function assertOpenSeaTwin(twin: OrderComponents, oswiki: OrderComponents, royalty: TwinRoyalty): TwinSummary {
   const fail = (reason: string): never => {
@@ -247,11 +251,11 @@ export function assertOpenSeaTwin(twin: OrderComponents, oswiki: OrderComponents
     }
     total += leg.startAmount;
   }
-  if (seller!.startAmount < sellerLeg(oswiki)) fail('OpenSea would pay you less than the OSWiki listing');
+  const unit = total / quantity;
+  if (seller!.startAmount + openSeaHalfStep(unit) * quantity < sellerLeg(oswiki)) fail('OpenSea would pay you less than the OSWiki listing');
   const oswikiTotal = oswiki.consideration.reduce((sum, leg) => sum + leg.startAmount, 0n);
   if (total < oswikiTotal) fail('the OpenSea price is below the OSWiki price');
 
-  const unit = total / quantity;
   const maxOpenSea = ((unit * BigInt(MAX_OPENSEA_FEE_BPS) + BPS_DENOMINATOR - 1n) / BPS_DENOMINATOR) * quantity;
   let openSeaPaid = 0n;
   let creatorPaid = 0n;
