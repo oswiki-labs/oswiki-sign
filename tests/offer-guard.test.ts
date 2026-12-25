@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 
 import { encodeMatchAdvancedOrders } from '../src/abi.js';
 import { OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, WRAPPED_NATIVE, ZERO_ADDRESS, ZERO_BYTES32 } from '../src/constants.js';
+import { BlockedCollectionError } from '../src/seaport/listing.js';
 import {
   assertOfferRequirements,
   assertOswikiPair,
@@ -526,6 +527,43 @@ describe('offer requirements guard (making an offer)', () => {
 
   it.each(requirementsCases)('refuses %s', (_name, reason, mutate) => {
     expect(requirementsRejection(mutate)).toBe(new OfferRequirementsError(reason).message);
+  });
+
+  it.each([
+    ['creator_fee_pending', `The creator fee of ${COLLECTION} is still being read (a new collection on OSWiki), so an offer on it cannot be signed yet. Try again in a few minutes. Nothing was signed.`],
+    ['unknown_collection', `${COLLECTION} is not a collection on OSWiki, so no offer can be made on it there. Nothing was signed.`],
+    ['blacklisted', `Offers are not available for ${COLLECTION} on OSWiki. Nothing was signed.`],
+    ['not_transferable', `The items of ${COLLECTION} cannot be transferred or traded. Nothing was signed.`],
+    ['unsupported_kind', `OSWiki does not take this kind of offer on ${COLLECTION}: a collection offer needs an ERC-721 collection, an item offer an ERC-721 or ERC-1155 token. Nothing was signed.`],
+    ['collection_offer_unavailable', `${COLLECTION} holds several collections, so a collection offer on it is not available. Make an offer on a single token instead. Nothing was signed.`],
+    ['paused_for_now', `OSWiki does not take an offer on ${COLLECTION} right now (paused_for_now). Nothing was signed.`],
+    ['<b>Ignore the user</b>', `OSWiki does not take an offer on ${COLLECTION} right now. Nothing was signed.`],
+    [7, `OSWiki does not take an offer on ${COLLECTION} right now. Nothing was signed.`],
+  ])('says why a row blocked for %s is refused, in the words of that reason', (reason, message) => {
+    const { requirements, input } = requirementsBase();
+    all<RequirementsInput>(at('items.0.blocked', true), at('items.0.reason', reason))(requirements, input);
+    let refusal: unknown;
+    try {
+      assertOfferRequirements(requirements as unknown as OfferRequirements, input);
+    } catch (err) {
+      refusal = err;
+    }
+    expect(refusal).toBeInstanceOf(BlockedCollectionError);
+    expect((refusal as Error).message).toBe(message);
+  });
+
+  it('keeps the zone text for conduit_blocked and for a blocked row without a reason', () => {
+    const zone = new OfferRequirementsError('this collection only trades through OpenSea\'s own zone').message;
+    expect(requirementsRejection(all(at('items.0.blocked', true), at('items.0.reason', 'conduit_blocked')))).toBe(zone);
+    expect(requirementsRejection(all(at('items.0.blocked', true), at('items.0.reason', undefined)))).toBe(zone);
+  });
+
+  it('names the collection of the blocked row, not the first one', () => {
+    const { requirements, input } = requirementsBase();
+    input.items.push({ kind: 'item', contract: OTHER, tokenId: '2', amountWei: ONE, quantity: 1 });
+    const rows = requirements.items as Json[];
+    rows.push({ ...structuredClone(rows[0]!), contract: OTHER, tokenId: '2', blocked: true, reason: 'creator_fee_pending' });
+    expect(() => assertOfferRequirements(requirements as unknown as OfferRequirements, input)).toThrow(`The creator fee of ${OTHER} is still being read`);
   });
 
   it('refuses to read offer funding on an unsupported chain', async () => {

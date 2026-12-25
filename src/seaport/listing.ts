@@ -57,6 +57,32 @@ export class ListingRequirementsError extends Error {
   }
 }
 
+export class BlockedCollectionError extends Error {
+  constructor(sentence: string) {
+    super(`${sentence} Nothing was signed.`);
+    this.name = 'BlockedCollectionError';
+  }
+}
+
+const REASON_RE = /^[a-z][a-z_-]{0,29}$/;
+
+/** Why a requirements row is blocked, by the server's `reason`; null for the zone case (`conduit_blocked` or no reason), which has its own text. */
+export function blockedSentence(reason: unknown, contract: string, order: 'listing' | 'offer'): string | null {
+  if (reason === null || reason === undefined || reason === 'conduit_blocked') return null;
+  const collection = contract.toLowerCase();
+  const offer = order === 'offer';
+  switch (reason) {
+    case 'creator_fee_pending': return `The creator fee of ${collection} is still being read (a new collection on OSWiki), so ${offer ? 'an offer on it' : 'a listing of it'} cannot be signed yet. Try again in a few minutes.`;
+    case 'unknown_collection': return `${collection} is not a collection on OSWiki, so ${offer ? 'no offer can be made on it there' : 'it cannot be listed there'}.`;
+    case 'blacklisted': return offer ? `Offers are not available for ${collection} on OSWiki.` : `${collection} cannot be listed on OSWiki.`;
+    case 'not_transferable': return `The items of ${collection} cannot be transferred or traded.`;
+    case 'unsupported_kind': return `OSWiki does not take this kind of offer on ${collection}: a collection offer needs an ERC-721 collection, an item offer an ERC-721 or ERC-1155 token.`;
+    case 'collection_offer_unavailable': return `${collection} holds several collections, so a collection offer on it is not available. Make an offer on a single token instead.`;
+  }
+  const code = typeof reason === 'string' && REASON_RE.test(reason) ? ` (${reason})` : '';
+  return `OSWiki does not take ${offer ? 'an offer on' : 'a listing of'} ${collection} right now${code}.`;
+}
+
 export class CounterUnavailableError extends Error {
   constructor() {
     super('Could not read the Seaport counter from the chain. Nothing was signed; try again.');

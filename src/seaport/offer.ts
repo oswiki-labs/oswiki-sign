@@ -11,7 +11,7 @@ import {
 } from '../abi.js';
 import { getOswikiFeeRecipient, OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, SIGNED_ZONE_V2_ADDRESS, WRAPPED_NATIVE, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
 import { assertZonePermission, orderHashFromAskId } from './fulfill.js';
-import { MAX_ROYALTY_BPS, MAX_SEAPORT_FEE_BPS, readSeaportCounter, REQUIRED_FEE_BPS } from './listing.js';
+import { BlockedCollectionError, blockedSentence, MAX_ROYALTY_BPS, MAX_SEAPORT_FEE_BPS, readSeaportCounter, REQUIRED_FEE_BPS } from './listing.js';
 import {
   computeOfferAmounts,
   parseOrderParameters,
@@ -122,7 +122,12 @@ export function assertOfferRequirements(
   if (requirements.feeRecipient?.toLowerCase() !== feeRecipient) fail('unexpected fee recipient');
   if (requirements.feeBps !== REQUIRED_FEE_BPS) fail('unexpected fee');
   if (!Array.isArray(requirements.items) || requirements.items.length !== input.items.length) fail('item count mismatch');
-  if (requirements.items.some(item => item?.blocked === true)) fail('this collection only trades through OpenSea\'s own zone');
+  requirements.items.forEach((item, i) => {
+    if (item?.blocked !== true) return;
+    const sentence = blockedSentence(item.reason, input.items[i]!.contract, 'offer');
+    if (sentence !== null) throw new BlockedCollectionError(sentence);
+    fail('this collection only trades through OpenSea\'s own zone');
+  });
 
   const openOffersWei = uintString(requirements.openOffersWei, 'open offers', fail);
   const requiredAllowanceWei = uintString(requirements.requiredAllowanceWei, 'required allowance', fail);

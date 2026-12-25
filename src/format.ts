@@ -10,8 +10,8 @@ export function trimAmount(wei: bigint, maxDecimals = 6): string {
   return cut ? `${whole}.${cut}` : whole!;
 }
 
-export function native(wei: bigint, chainId: number): string {
-  return `${trimAmount(wei)} ${NATIVE_SYMBOL[chainId] ?? 'NATIVE'}`;
+export function native(wei: bigint, chainId: number, maxDecimals = 6): string {
+  return `${trimAmount(wei, maxDecimals)} ${NATIVE_SYMBOL[chainId] ?? 'NATIVE'}`;
 }
 
 export function wrapped(wei: bigint, chainId: number): string {

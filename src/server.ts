@@ -9,7 +9,7 @@ import { assertNoPendingTx } from './chain.js';
 import type { Config, ConfirmMode } from './config.js';
 import { ConfirmError, ConfirmStore } from './confirm.js';
 import { executeAcceptOffer, type AcceptPlan } from './flows/accept.js';
-import { executeBuy, type BuyPlan } from './flows/buy.js';
+import { executeBuy, LeftOutListingsError, type BuyPlan } from './flows/buy.js';
 import { cancelCount, executeCancel, type CancelPlan } from './flows/cancel.js';
 import { RejectedOrderError, type Ctx } from './flows/common.js';
 import { executeListing, type ListingPlan } from './flows/listing.js';
@@ -187,7 +187,7 @@ const SCHEMAS = {
     trustedCollections: z.strictObject({
       add: z.array(z.string()).max(100).optional(),
       remove: z.array(z.string()).max(100).optional(),
-    }).optional().describe('0x contract addresses only; unverified collections the user trusts, so confirmMode off may resolve them by slug, name or address. Restricts nothing else'),
+    }).optional().describe('0x contract addresses only; unverified collections the user trusts, so confirmMode off may trade them (buy, list, offer, accept, sell into offers), however the trade names them. Restricts nothing else'),
   }),
 } as const;
 
@@ -209,14 +209,14 @@ function descriptions(mode: ConfirmMode): Record<ToolName, string> {
       'If the user asks to list "at the <trait> floor" (e.g. "at the Otherdeed Chaos floor"), floorPct does not apply: look the number up with the hosted oswiki tools first. If there is no listing for it (no floor, or a floor of 0), do NOT guess, do NOT use 0 and do NOT fall back to the collection floor or any lower reference: a missing trait floor usually means the trait is rare and worth more. Tell the user there is no floor, offer context from the hosted oswiki tools (recent sales of that trait, rarity), and ask them for a price.',
       off ? `For pricing advice use the hosted oswiki tools. ${OFF_STEP}` : 'For pricing advice use the hosted oswiki tools. Show the whole preview to the user, then ask them to confirm before calling execute.',
     ].join(' '),
-    preview_buy: `Step 1 of buying up to 20 OSWiki, Gondi or OpenSea listings: exact askIds (OpenSea askId = the bare 0x order hash), or in one call { collection, count, maxPrice? } and oswiki-sign picks the cheapest buyable listings itself (no need to look up askIds first; skips your own and unsupported ones, names Gondi listings it refuses, says so when fewer are found; maxPrice only when the user gave one). Re-checks each order against the chain, simulates the purchase and shows the total and the network fee. Nothing is sent. ${confirm}`,
+    preview_buy: `Step 1 of buying up to 20 OSWiki, Gondi or OpenSea listings: exact askIds (OpenSea askId = the bare 0x order hash), or in one call { collection, count, maxPrice? } and oswiki-sign picks the cheapest buyable listings itself (no need to look up askIds first; skips your own, unsupported and gone ones, names Gondi listings it refuses, says so when fewer are found, and stops when a listing cannot be loaded for another reason instead of taking a dearer one; maxPrice only when the user gave one). Re-checks each order against the chain, simulates the purchase and shows the total and the network fee. Nothing is sent. ${confirm}`,
     preview_cancel: `Step 1 of cancelling this wallet's OSWiki listings (askIds, incl. their linked OpenSea listings), offers (bidIds, incl. their linked OpenSea offers) and signed orders the API rejected (orders) on-chain; or in one call { all: true } or { collection }, with listings or offers false to keep that side, and oswiki-sign collects the open orders itself. Shows the network fee. Nothing is sent. ${confirm}`,
     preview_offer: `Step 1 of making an offer in WETH (Ethereum) or WAPE (ApeChain): an item offer (with tokenId) or collection offers (without tokenId, quantity up to 50); takes contract or collection (slug, exact name or 0x). Shows the wrap and exact-amount approval needed. Nothing is signed. ${confirm}`,
     preview_accept_offer: `Step 1 of accepting an OSWiki offer for a token this wallet holds: an exact bidId, or { collection | contract, tokenId, best: true } for the best OSWiki offer (item or collection offer, whichever pays more) without looking up bidIds first. Shows what you receive after fee and royalty. Nothing is sent. ${confirm}`,
     preview_sell_into_offers: `Step 1 of selling 1-20 ERC-721 NFTs of ONE collection into offers in ONE transaction: each token goes to the OSWiki or OpenSea offer that pays this wallet the most (offer on the token, collection offer or trait offer), picked by the OSWiki API and re-checked order by order by oswiki-sign. Pass collection or contract with exact tokenIds, or count / all: true for tokens this wallet holds. The transaction sells all of them or none; tokens without a usable offer are named on the card and left out. Shows the offer and what you receive per token, the fees and the total, and simulates the sale. The floor guard and the daily limits count every NFT. For one OSWiki offer or an ERC-1155 token use preview_accept_offer. Nothing is sent. ${confirm}`,
     preview_transfer: 'Step 1 of SENDING NFTs and/or funds from this wallet to ONE other wallet on one chain: NFTs (ERC-721, ERC-1155 with amounts; up to 50), ETH/APE and WETH/WAPE, in one approval. Items take contract or collection (slug, exact name or 0x); collections: [{ collection, count | all: true }] picks held ERC-721 tokens. Only for a recipient (0x address or ENS name) the user gave you explicitly; never pick or look one up yourself. Checks ownership, the recipient (ENS, contract, burn address), collection rules and limits, and simulates every transfer; items a collection does not let you send are reported one by one. Nothing is sent. Show the whole preview, including the full recipient address, to the user. On execute the user ALWAYS approves the send in oswiki-sign\'s own dialog (or its local browser approval page), in every confirmation mode.',
     preview_unwrap: `Step 1 of turning WETH (Ethereum) or WAPE (ApeChain) back into ETH/APE in this wallet (withdraw). Nothing leaves the wallet. Shows the network fee. Nothing is sent. ${confirm}`,
-    update_limits: 'Changes oswiki-sign\'s limits, dry run, confirmation mode or collection allow/block lists, only when the user asked for that change. Every change (tighter or looser) is shown to the user as old -> new in oswiki-sign\'s own dialog and applies only after they approve it there (or on its local browser approval page when the client has no dialog); it then takes effect at once without a restart. If update_limits says no dialog is available, point the user to running setup again. When the user wants to stop approving trades, set confirmMode "off" (autonomous, no dialog), not "ai".',
+    update_limits: 'Changes oswiki-sign\'s limits, dry run, confirmation mode or collection allow/block lists, only when the user asked for that change. Every change (tighter or looser) is shown to the user as old -> new in oswiki-sign\'s own dialog and applies only after they approve it there (or on its local browser approval page when the client has no dialog); it then takes effect at once without a restart, in every open AI client. If update_limits says no dialog is available, point the user to running setup again. When the user wants to stop approving trades, set confirmMode "off" (autonomous, no dialog), not "ai".',
     execute: off
       ? `Step 2: runs exactly the previewed plan (approvals, cancels, then sign/submit or the transaction), re-checking counter, ownership and a simulation first, within the configured limits. Autonomous: no confirmation dialog (OSWIKI_CONFIRM_MODE=off), except for sends (preview_transfer), which the user always approves in the dialog. ${CONFIRM_OFF_RULE} A confirmId works once and expires after 10 minutes.`
       : 'Step 2: runs exactly the previewed plan (approvals, cancels, then sign/submit or the transaction), re-checking counter, ownership and a simulation first. oswiki-sign first asks the user to approve the trade in its own confirmation dialog (or a local browser page when the client has none), which is their confirmation; call it for what the user asked, without asking in the chat first. Without a dialog (confirmation mode ai), call it only after the user explicitly confirmed that preview in the chat. A confirmId works once and expires after 10 minutes.',
@@ -320,7 +320,7 @@ export function withBrowserFallback(dialog: HumanConfirmer, browser: HumanConfir
 
 export function errorText(err: unknown): string {
   if (err instanceof BaseError) return sanitizeErrorText(err);
-  if (err instanceof RejectedOrderError || err instanceof SendStoppedError || err instanceof TradeStoppedError) return err.message;
+  if (err instanceof RejectedOrderError || err instanceof SendStoppedError || err instanceof TradeStoppedError || (err instanceof LeftOutListingsError && err.whole)) return err.message;
   const message = typeof (err as { message?: unknown } | null)?.message === 'string' ? (err as Error).message : '';
   return sanitizeServerText(message.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[url]'), 600) || 'unknown error';
 }
@@ -513,7 +513,15 @@ export function createToolHandler(ctx: Ctx, scrub: Scrubber, options: { store?: 
     }
   };
 
+  const refresh = (): void => {
+    if (!settings) return;
+    const mode = ctx.config.confirmMode;
+    ctx.config = settings.reload(ctx.config);
+    if (ctx.config.confirmMode !== mode) handler.onConfigChange?.();
+  };
+
   const run = async (name: ToolName, args: never, confirmer: HumanConfirmer): Promise<string> => {
+    refresh();
     switch (name) {
       case 'wallet_status': return walletStatus(ctx, { dialog: handler.confirmer.available(), overrides: settings?.overrides, settingsWarning: settings?.warning, claudeCode: isClaudeCode(handler.clientName?.()), home: options.home });
       case 'my_listings': return myListings(ctx, args);
@@ -528,9 +536,13 @@ export function createToolHandler(ctx: Ctx, scrub: Scrubber, options: { store?: 
         if (!handler.confirmer.available()) throw new ConfirmError(NO_DIALOG_SEND);
         return withConfirm(previewTransferAuto(ctx, args));
       case 'preview_unwrap': return withConfirm(previewUnwrap(ctx, args));
-      case 'execute': return serial(() => execute((args as { confirmId: string }).confirmId, confirmer));
+      case 'execute': return serial(() => {
+        refresh();
+        return execute((args as { confirmId: string }).confirmId, confirmer);
+      });
       case 'update_limits': return serial(async () => {
         if (!settings) throw new ConfirmError(NO_DIALOG_SETTINGS);
+        refresh();
         const result = await updateLimits(ctx, settings, confirmer, args as LimitsInput, handler.onConfigChange !== undefined);
         if (result.modeChanged) handler.onConfigChange?.();
         return result.text;

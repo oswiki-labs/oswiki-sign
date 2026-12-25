@@ -1,8 +1,22 @@
-import type { CollectionInfo, VerifiedCollection } from '../api.js';
+import { sanitizeServerText, type CollectionInfo, type VerifiedCollection } from '../api.js';
+import type { Config } from '../config.js';
 import type { SupportedChainId } from '../constants.js';
-import { floorToWei, type Ctx } from './common.js';
+import { chainLabel, shortHex } from '../format-card.js';
+import { floorToWei, GuardError, type Ctx } from './common.js';
 
 export const PRICE_OVER_FLOOR_FACTOR = 3n;
+
+/** API names and slugs reach the card and the AI: no control or invisible chars, no quotes or angle brackets, slugs strictly shaped. */
+export function cleanName(value: unknown): string {
+  return sanitizeServerText(value, 80).replace(/["`<>]/g, '\'');
+}
+
+/** With confirmation off nobody reviews the card, so a trade touches only a verified collection or one on OSWIKI_TRUSTED_COLLECTIONS, whichever argument named its contract. */
+export function assertVerifiedOrTrusted(config: Config, chainId: SupportedChainId, collection: { address: string; name?: string | null; verified?: boolean | null }): void {
+  const address = collection.address.toLowerCase();
+  if (config.confirmMode !== 'off' || collection.verified === true || config.trustedCollections?.has(address) === true) return;
+  throw new GuardError(`${cleanName(collection.name) || shortHex(address)} is not verified. If the user trusts it, they can add it with update_limits trustedCollections (approved in oswiki-sign's dialog). Contract ${address} on ${chainLabel(chainId)}${collection.verified === false ? '' : ', verified status unknown'}; with confirmation off oswiki-sign trades only verified or trusted collections. Nothing was signed or sent.`);
+}
 
 export function normalizeName(name: string): string {
   return name.normalize('NFKC').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -48,13 +62,15 @@ export interface CollectionCheck {
   /** Plain sentences for the user, shown as ⚠ lines. */
   warnings: string[];
   floorWei: bigint | null;
+  /** null when the API does not say, or the profile could not be loaded. */
+  verified: boolean | null;
 }
 
 /** Buy-side context for one collection: name, verified badge, floor, and copycat warnings. Never blocks. */
 export async function checkBuyCollection(ctx: Ctx, chainId: SupportedChainId, contract: string, verifiedList: VerifiedCollection[] | null): Promise<CollectionCheck> {
   const info: CollectionInfo | null = await ctx.api.collection(chainId, contract).catch(() => null);
   if (!info) {
-    return { name: contract, badge: 'profile unavailable', floorWei: null, warnings: [`The collection profile could not be loaded, so its name, verified status and floor are unchecked. Make sure this is the contract you mean: ${contract}`] };
+    return { name: contract, badge: 'profile unavailable', floorWei: null, verified: null, warnings: [`The collection profile could not be loaded, so its name, verified status and floor are unchecked. Make sure this is the contract you mean: ${contract}`] };
   }
   const name = info.name || contract;
   const floorWei = floorToWei(info.floorPrice);
@@ -66,5 +82,5 @@ export async function checkBuyCollection(ctx: Ctx, chainId: SupportedChainId, co
     if (lookalike) warnings.push(`"${name}" looks like the verified collection "${lookalike.name}" (${lookalike.address}), but this is a different contract (${contract}). It may be a copycat.`);
     if (!verifiedList) warnings.push('The verified collection list could not be loaded, so copycat names were not checked.');
   }
-  return { name, badge, warnings, floorWei };
+  return { name, badge, warnings, floorWei, verified: info.verified ?? null };
 }

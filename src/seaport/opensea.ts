@@ -137,6 +137,29 @@ export function minimumOpenSeaUnitPrice(startUnitWei: bigint, sellerUnitWei: big
   throw new Error('Could not price the OpenSea listing');
 }
 
+/**
+ * OpenSea refuses unit prices with more than four significant digits and names the nearest allowed one.
+ * This is that price, or the next step up when the nearest one would fall below `atLeastWei`. Same rule as the site.
+ */
+export function openSeaAllowedPrice(unitPriceWei: bigint, atLeastWei = 0n): bigint {
+  const digits = unitPriceWei.toString().length;
+  if (unitPriceWei <= 0n || digits <= 4) return unitPriceWei;
+  const step = 10n ** BigInt(digits - 4);
+  const nearest = ((unitPriceWei + step / 2n) / step) * step;
+  return nearest >= atLeastWei ? nearest : ((unitPriceWei + step - 1n) / step) * step;
+}
+
+/** The copy's unit price: the site's price (OSWiki price plus markup, as OpenSea accepts it), raised in allowed steps while the payout would be below `sellerUnitWei`. */
+export function openSeaTwinUnitPrice(oswikiUnitWei: bigint, markupBps: number, sellerUnitWei: bigint, terms: UsableOpenSeaTerms, offerer: string): bigint {
+  let price = openSeaAllowedPrice(applyOpenSeaMarkup(oswikiUnitWei, markupBps), oswikiUnitWei);
+  for (let i = 0; i < 8; i++) {
+    const needed = minimumOpenSeaUnitPrice(price, sellerUnitWei, terms, offerer);
+    if (needed === price) return price;
+    price = openSeaAllowedPrice(needed, needed);
+  }
+  throw new Error('Could not price the OpenSea listing');
+}
+
 export function generateOpenSeaSalt(randomBytes: (length: number) => Uint8Array = length => new Uint8Array(nodeRandomBytes(length))): bigint {
   const bytes = randomBytes(32);
   if (bytes.length !== 32) throw new Error('Salt needs 32 random bytes');
@@ -151,8 +174,8 @@ function sellerLeg(order: OrderComponents): bigint {
 }
 
 /**
- * The OpenSea twin: same offer, times and counter as the OSWiki order, priced at the markup and
- * never below what pays the seller at least the OSWiki payout.
+ * The OpenSea twin: same offer, times and counter as the OSWiki order, priced at the markup in the four
+ * significant digits OpenSea accepts and never below what pays the seller at least the OSWiki payout.
  */
 export function buildOpenSeaOrder(oswiki: OrderComponents, terms: UsableOpenSeaTerms, salt?: bigint, markupBps = 0): OrderComponents {
   if (oswiki.conduitKey.toLowerCase() !== OPENSEA_CONDUIT_KEY) throw new Error('Unexpected conduit key');
@@ -163,7 +186,7 @@ export function buildOpenSeaOrder(oswiki: OrderComponents, terms: UsableOpenSeaT
 
   const offerer = oswiki.offerer.toLowerCase() as Address;
   const sellerUnit = (sellerLeg(oswiki) + quantity - 1n) / quantity;
-  const unitPrice = minimumOpenSeaUnitPrice(applyOpenSeaMarkup(total / quantity, markupBps), sellerUnit, terms, offerer);
+  const unitPrice = openSeaTwinUnitPrice(total / quantity, markupBps, sellerUnit, terms, offerer);
   const amounts = computeOpenSeaAmounts({ unitPriceWei: unitPrice, quantity, terms, offerer });
   const native = (amount: bigint, recipient: Address): SeaportConsiderationItem => ({
     itemType: SEAPORT_ITEM_TYPE.NATIVE,

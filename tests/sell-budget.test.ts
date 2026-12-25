@@ -18,7 +18,7 @@ function setupListing(h: Harness, options: { floor?: number | null; tokens?: num
   for (let id = 1; id <= (options.tokens ?? 60); id++) h.chain.owners.set(`${COLLECTION}:${id}`, TEST_ADDRESS);
   h.chain.approvals.add(COLLECTION);
   h.api.routes.set('GET /v1/orders/params', () => ({ bounds: { minUnitPriceWei: '1000000000000000' } }));
-  h.api.routes.set(`GET /v1/collections/${COLLECTION}`, () => ({ address: COLLECTION, name: 'Otherdeed Expanded', stats: { floorPrice: options.floor === undefined ? 1 : options.floor, currency: 'ETH' } }));
+  h.api.routes.set(`GET /v1/collections/${COLLECTION}`, () => ({ address: COLLECTION, name: 'Otherdeed Expanded', verified: true, stats: { floorPrice: options.floor === undefined ? 1 : options.floor, currency: 'ETH' } }));
   h.api.routes.set('GET /v1/sales', () => []);
   h.api.routes.set(`GET /v1/collections/${COLLECTION}/tokens`, () => []);
   h.api.routes.set('GET /v1/listings', () => []);

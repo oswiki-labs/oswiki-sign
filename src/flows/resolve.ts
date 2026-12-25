@@ -7,8 +7,9 @@ import { native, parsePositiveAmount } from '../format.js';
 import { addCardText, addCardWarning, chainLabel, shortHex, type CardPreview } from '../format-card.js';
 import { MAX_LISTINGS_PER_REQUEST } from '../seaport/listing.js';
 import { previewAcceptOffer, type AcceptPlan } from './accept.js';
-import { MARKETPLACE_NAME, MAX_BUY_ITEMS, previewBuy, RefusedGondiListingsError, type BuyPlan } from './buy.js';
+import { LeftOutListingsError, MARKETPLACE_NAME, MAX_BUY_ITEMS, previewBuy, type BuyPlan } from './buy.js';
 import { MAX_CANCELS, previewCancel, type CancelPlan } from './cancel.js';
+import { assertVerifiedOrTrusted, cleanName } from './collection-check.js';
 import { ADDRESS_RE, assertBuyingEnabled, assertCollectionAllowed, chainOf, floorToWei, GuardError, me, readIsErc1155, TOKEN_ID_RE, type Ctx } from './common.js';
 import { previewListing, type ListingInput, type ListingPlan } from './listing.js';
 import { previewOffer, type OfferInput, type OfferPlan } from './offer.js';
@@ -34,11 +35,6 @@ export function collectionLabel(collection: ResolvedCollection): string {
   return collection.name || shortHex(collection.address);
 }
 
-/** API names and slugs reach the card and the AI: no control or invisible chars, no quotes or angle brackets, slugs strictly shaped. */
-export function cleanName(value: unknown): string {
-  return sanitizeServerText(value, 80).replace(/["`<>]/g, '\'');
-}
-
 export function cleanSlug(value: unknown): string {
   return typeof value === 'string' && SLUG_RE.test(value) ? value.toLowerCase() : '';
 }
@@ -58,9 +54,7 @@ function candidateText(row: CollectionMatch): string {
  */
 export async function resolveCollection(ctx: Ctx, chainId: SupportedChainId, reference: string): Promise<ResolvedCollection> {
   const resolved = await resolveAny(ctx, chainId, reference);
-  if (ctx.config.confirmMode === 'off' && resolved.verified !== true && ctx.config.trustedCollections?.has(resolved.address) !== true) {
-    throw new GuardError(`${collectionLabel(resolved)} is not verified. If the user trusts it, they can add it with update_limits trustedCollections (approved in oswiki-sign's dialog). Contract ${resolved.address} on ${chainLabel(chainId)}${resolved.verified === false ? '' : ', verified status unknown'}; with confirmation off oswiki-sign resolves only verified or trusted collections. Nothing was signed or sent.`);
-  }
+  assertVerifiedOrTrusted(ctx.config, chainId, resolved);
   return resolved;
 }
 
@@ -234,7 +228,7 @@ export async function previewBuyAuto(ctx: Ctx, input: BuyInput): Promise<CardPre
     return true;
   });
   const advertisedWei = new Map(pool.map(row => [row.askId, floorToWei(row.price)!]));
-  const skippedText = [own > 0 ? `${own} of your own` : '', unsupported > 0 ? `${unsupported} not buyable here (marketplace or order type)` : '', aboveMax > 0 ? `${aboveMax} above maxPrice` : ''].filter(Boolean).join(', ');
+  const skippedText = () => [own > 0 ? `${own} of your own` : '', unsupported > 0 ? `${unsupported} not buyable here (marketplace or order type)` : '', aboveMax > 0 ? `${aboveMax} above maxPrice` : ''].filter(Boolean).join(', ');
 
   const dropped = new Set<string>();
   const refused = new Map<string, string>();
@@ -244,24 +238,24 @@ export async function previewBuyAuto(ctx: Ctx, input: BuyInput): Promise<CardPre
   for (let attempt = 0; attempt <= BUY_RETRIES && !preview; attempt++) {
     picked = pool.filter(row => !dropped.has(row.askId)).slice(0, count);
     if (picked.length === 0) {
-      throw new GuardError(`No buyable listing of ${name} on ${chainLabel(chainId)}${maxWei !== null ? ` at or under ${native(maxWei, chainId)}` : ''}${skippedText ? ` (skipped: ${skippedText})` : ''}.${refused.size > 0 ? ` ${leftOut()}` : ''} Nothing was sent.`);
+      throw new GuardError(`No buyable listing of ${name} on ${chainLabel(chainId)}${maxWei !== null ? ` at or under ${native(maxWei, chainId)}` : ''}${skippedText() ? ` (skipped: ${skippedText()})` : ''}.${refused.size > 0 ? ` ${leftOut()}` : ''} Nothing was sent.`);
     }
     let result: CardPreview<BuyPlan>;
     try {
       result = await previewBuy(ctx, { chainId, askIds: picked.map(row => row.askId) });
     } catch (err) {
-      if (err instanceof RefusedGondiListingsError) {
-        for (const { askId, reason } of err.refused) {
-          dropped.add(askId);
-          refused.set(askId, reason);
-        }
-        attempt--;
-        continue;
+      if (!(err instanceof LeftOutListingsError)) throw err;
+      for (const { askId, reason } of err.refused) {
+        dropped.add(askId);
+        refused.set(askId, reason);
       }
-      const message = String((err as { message?: unknown } | null)?.message ?? '').toLowerCase();
-      const bad = picked.filter(row => message.includes(row.askId));
-      if (bad.length === 0 || attempt === BUY_RETRIES) throw err;
-      for (const row of bad) dropped.add(row.askId);
+      for (const { askId, why } of err.skipped) {
+        dropped.add(askId);
+        if (why === 'own') own++;
+        if (why === 'unsupported') unsupported++;
+      }
+      if (err.skipped.length === 0) attempt--;
+      else if (attempt === BUY_RETRIES) throw new GuardError(`The listings of ${name} keep changing: ${dropped.size} of the cheapest were gone when they were checked. Nothing was sent. Try again in a moment.`);
       continue;
     }
     const foreign = result.plan.entries.filter(entry => entry.contract.toLowerCase() !== collection.address);
@@ -293,7 +287,7 @@ export async function previewBuyAuto(ctx: Ctx, input: BuyInput): Promise<CardPre
     notes.push(`Left out, refused by oswiki-sign: ${[...refused].map(([askId, reason]) => `${askId} (${reason})`).join('; ')}. Tell the user.`);
   }
   if (found < count) {
-    const short = `Only ${plural(found, 'buyable listing')} found, you asked for ${count}${skippedText ? ` (skipped: ${skippedText})` : ''}.`;
+    const short = `Only ${plural(found, 'buyable listing')} found, you asked for ${count}${skippedText() ? ` (skipped: ${skippedText()})` : ''}.`;
     lines.push(short);
     notes.push(`${short} Tell the user before executing.`);
   }
@@ -454,9 +448,7 @@ export async function previewOfferAuto(ctx: Ctx, input: OfferAutoInput): Promise
   const chainId = chainOf(input.chainId);
   assertBuyingEnabled(ctx.config, chainId);
   const refs = new CollectionRefs(ctx, chainId);
-  const contract = await refs.contract(input, 'The offer');
-  const preview = await previewOffer(ctx, { ...input, contract });
-  return decorate(preview, refs.lines(), refs.warnings());
+  return previewOffer(ctx, { ...input, contract: await refs.contract(input, 'The offer') });
 }
 
 export interface AcceptAutoInput {

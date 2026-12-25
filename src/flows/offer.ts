@@ -17,6 +17,7 @@ import { REQUIRED_FEE_BPS } from '../seaport/listing.js';
 import { buildOfferOrder, serializeOrderComponents, type OfferKind, type OrderComponents } from '../seaport/order.js';
 import { signSeaportBulkOrders, signSeaportOrder, type SignedSeaportOrder } from '../seaport/sign.js';
 import { zoneHeader, zoneLabel } from '../seaport/zone.js';
+import { assertVerifiedOrTrusted, checkBuyCollection, PRICE_OVER_FLOOR_FACTOR } from './collection-check.js';
 import { ADDRESS_RE, assertBuyingEnabled, assertCollectionAllowed, assertMaxBuy, chainOf, GuardError, me, readIsErc1155, RejectedOrderError, rejectedOrdersText, TOKEN_ID_RE, unacceptedIndexes, type Ctx } from './common.js';
 import { assertSafeForWeth, assertSafeReceiver } from './payment-processor.js';
 import { afterSends, txStep } from './tx-steps.js';
@@ -110,14 +111,16 @@ export async function previewOffer(ctx: Ctx, input: OfferInput): Promise<CardPre
   const tokenId = offerKind === 'item' ? String(input.tokenId) : null;
   const items: OfferItemRequest[] = [{ kind: offerKind, contract, tokenId, amountWei, quantity }];
   const client = ctx.chains.client(chainId);
-  const [requirements, funding, isErc1155, openOffers, collectionName] = await Promise.all([
+  const [requirements, funding, isErc1155, openOffers, check] = await Promise.all([
     ctx.api.offerRequirements({ chainId, maker: offerer, items: [{ kind: offerKind, contract, tokenId, amountWei: amountWei.toString(), quantity }] }),
     readOfferFunding(client, chainId, offerer),
     readIsErc1155(client, contract),
     ownOpenOffersWei(ctx, chainId, offerer),
-    ctx.api.collection(chainId, contract).then(info => info.name || null, () => null),
+    ctx.api.verifiedCollections(chainId).catch(() => null).then(verified => checkBuyCollection(ctx, chainId, contract, verified)),
     assertSafeReceiver(client, chainId, offerer, [contract], 'bidder'),
   ]);
+  const collectionName = check.name === contract ? null : check.name;
+  assertVerifiedOrTrusted(ctx.config, chainId, { address: contract, name: collectionName, verified: check.verified });
   const checked = assertOfferRequirements(requirements, { chainId, maker: offerer, items });
   const requirement = checked.items[0]!;
   if (requirement.isErc1155 !== isErc1155) throw new OfferRequirementsError('token standard mismatch');
@@ -155,7 +158,10 @@ export async function previewOffer(ctx: Ctx, input: OfferInput): Promise<CardPre
   const name = collectionName || shortHex(contract);
   const what = offerKind === 'item' ? `${name} #${tokenId}` : `${quantity} × any ${name}`;
   const card = new Card(offerKind === 'item' ? 'offer' : 'collection offer', chainId)
-    .row(what, wrapped(total, chainId));
+    .row(what, wrapped(total, chainId))
+    .text(`${check.badge} · floor ${check.floorWei === null ? 'none' : native(check.floorWei, chainId)}`, 2);
+  if (check.floorWei !== null && amountWei > check.floorWei * PRICE_OVER_FLOOR_FACTOR) card.warn(`This offers more than ${PRICE_OVER_FLOOR_FACTOR}x the collection floor (${native(check.floorWei, chainId)})${quantity > 1 ? ' for each' : ''}.`, 2);
+  for (const warning of check.warnings) card.warn(warning, 2);
   if (quantity > 1) card.row('Each', wrapped(amountWei, chainId), 2);
   card.row(`OSWiki fee ${bpsLabel(REQUIRED_FEE_BPS)}`, `−${wrapped(requirement.feeWeiBig, chainId)}`, 2)
     .row(requirement.royaltyWeiBig > 0n ? `Royalty ${percentLabel(requirement.royaltyWeiBig, amountWei)}` : 'Royalty', requirement.royaltyWeiBig > 0n ? `−${wrapped(requirement.royaltyWeiBig, chainId)}` : 'none', 2)

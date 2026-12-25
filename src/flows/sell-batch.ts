@@ -22,6 +22,7 @@ import {
 } from '../seaport/sell-batch.js';
 import { isSignedZone } from '../seaport/zone.js';
 import { checkAcceptRoyalty, royaltyLeg } from './accept.js';
+import { assertVerifiedOrTrusted } from './collection-check.js';
 import { ADDRESS_RE, assertCollectionAllowed, assertHolds, chainOf, GuardError, me, probeConduit, readIsErc1155, setApprovalData, TOKEN_ID_RE, type Ctx } from './common.js';
 import { assertSafeForWeth } from './payment-processor.js';
 import { applyMinFloor, belowFloor, belowFloorLabel, fetchFloor } from './references.js';
@@ -140,6 +141,7 @@ export async function previewSellBatch(ctx: Ctx, input: { chainId: number; contr
     fetchFloor(ctx, chainId, contract),
     assertSafeForWeth(client, chainId, wallet, 'sale'),
   ]);
+  assertVerifiedOrTrusted(ctx.config, chainId, { address: contract, name: info?.name, verified: info?.verified });
   if (probe === 'blocked' && !allSignedZone(guarded)) throw new GuardError('This collection blocks transfers through the OpenSea conduit, so its NFTs cannot be sold into offers here.');
 
   const floorNotes = new Set<string>();

@@ -79,7 +79,7 @@ function setupAccept(h: Harness, floor: number | null = 1.2) {
 }
 
 function setupOffer(h: Harness) {
-  h.api.routes.set(`GET /v1/collections/${COLLECTION}`, () => ({ address: COLLECTION, name: 'Otherdeed Expanded', stats: { floorPrice: 0.5 } }));
+  h.api.routes.set(`GET /v1/collections/${COLLECTION}`, () => ({ address: COLLECTION, name: 'Otherdeed Expanded', verified: true, stats: { floorPrice: 0.5 } }));
   h.api.routes.set('POST /v1/bids/requirements', (body) => {
     const item = (body as { items: Array<{ kind: string; contract: string; tokenId: string | null; amountWei: string; quantity: number }> }).items[0]!;
     const amount = BigInt(item.amountWei);
@@ -207,7 +207,7 @@ describe('approval cards', () => {
     const card = cardOf(preview.text);
     print('offer', card);
     expect(card.split('\n')[0]).toBe('APPROVE COLLECTION OFFER · Ethereum');
-    expect(card).toMatch(/\n3 × any Otherdeed Expanded +1\.2 WETH\n/);
+    expect(card).toMatch(/\n3 × any Otherdeed Expanded +1\.2 WETH\n {2}✓ verified · floor 0\.5 ETH\n {2}Each +0\.4 WETH\n/);
     expect(card).toMatch(/\n {2}Each seller receives +0\.376 WETH\n/);
     expect(card).toMatch(/\nFirst wrap \(1 transaction\) +0\.7 ETH → WETH\n/);
     expect(card).toMatch(/\nApprove \(1 transaction\) +1\.2 WETH\n {2}Seaport may spend exactly this/);

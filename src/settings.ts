@@ -90,6 +90,15 @@ export function clearOverrides(stateDir: string): void {
   rmSync(settingsFile(stateDir), { force: true });
 }
 
+export const SETTINGS_KEPT_WARNING = 'WARNING: ~/.oswiki-sign/settings.json could not be read or failed its integrity check, so it is ignored and the settings that were in force before it changed stay in force. An approved update_limits change writes it anew.';
+
+export class SettingsChangedError extends Error {
+  constructor() {
+    super('The settings were changed from another AI client or by setup while the dialog was open, so this change was not applied. Nothing was changed. Call update_limits again to see the values now in force.');
+    this.name = 'SettingsChangedError';
+  }
+}
+
 /** Effective config = env (setup) values overridden by the verified chat changes in settings.json. */
 export class SettingsStore {
   private readonly lockFile: string;
@@ -121,6 +130,21 @@ export class SettingsStore {
     }
   }
 
+  /** Reads the file again in a running process. A file that fails its check keeps the settings in force, so it can never loosen a limit. */
+  reload(inForce: Config): Config {
+    const read = readOverrides(this.stateDir, this.macKey);
+    try {
+      if (read.warning !== null) throw new Error(read.warning);
+      const config = loadConfig({ ...this.baseEnv, ...read.overrides });
+      this.overrides = read.overrides;
+      this.warning = null;
+      return config;
+    } catch {
+      this.warning ??= SETTINGS_KEPT_WARNING;
+      return inForce;
+    }
+  }
+
   preview(next: Overrides): Config {
     return loadConfig({ ...this.baseEnv, ...next });
   }
@@ -129,9 +153,12 @@ export class SettingsStore {
     return this.overrides[key] ?? this.baseEnv[key];
   }
 
-  save(next: Overrides): Config {
+  /** `base` is what `next` was built on: a file another client changed since then is never overwritten. */
+  save(next: Overrides, base: Overrides): Config {
     return withFileLock(this.stateDir, this.lockFile, () => {
       const config = this.preview(next);
+      const read = readOverrides(this.stateDir, this.macKey);
+      if (read.warning === null && body(read.overrides) !== body(base)) throw new SettingsChangedError();
       writeOverrides(this.stateDir, this.macKey, next);
       this.overrides = next;
       this.warning = null;

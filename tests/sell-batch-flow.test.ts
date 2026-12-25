@@ -169,6 +169,29 @@ describe('preview_sell_into_offers', () => {
     expect(setup.requests).toHaveLength(0);
   });
 
+  it('with confirmation off refuses an unverified collection named by contract, and takes a trusted one (L604)', async () => {
+    const unverified = (h: Harness) => {
+      setupSellBatch(h);
+      const profile = { address: SB_CONTRACT, name: SB_NAME, verified: false, stats: { floorPrice: 0.9, currency: 'ETH' } };
+      h.api.routes.set(`GET /v1/collections/${SB_CONTRACT}`, () => profile);
+    };
+    const off = sellHarness({ env: { OSWIKI_CONFIRM_MODE: 'off' } });
+    unverified(off);
+    const refused = await off.call('preview_sell_into_offers', sellArgs());
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toMatch(new RegExp(`^Error: ${SB_NAME} is not verified\\..*Contract ${SB_CONTRACT} on Ethereum; with confirmation off oswiki-sign trades only verified or trusted collections\\. Nothing was signed or sent\\.$`));
+    expect(off.handler.store.size).toBe(0);
+
+    const trusted = sellHarness({ env: { OSWIKI_CONFIRM_MODE: 'off', OSWIKI_TRUSTED_COLLECTIONS: SB_CONTRACT } });
+    unverified(trusted);
+    const dialog = sellHarness();
+    unverified(dialog);
+    for (const h of [trusted, dialog]) {
+      const preview = await h.call('preview_sell_into_offers', sellArgs());
+      expect(preview.isError, preview.text).toBe(false);
+    }
+  });
+
   it('refuses the whole batch when one offer is the wallet\'s own', async () => {
     const h = sellHarness();
     const setup = setupSellBatch(h);

@@ -10,6 +10,7 @@ import { assertOswikiSeaportOffer, encodeOfferAccept, type GuardedOfferAccept } 
 import { isOpenSeaAcceptStale } from '../seaport/opensea-offer.js';
 import { SEAPORT_ITEM_TYPE, type OfferKind, type SeaportConsiderationItem } from '../seaport/order.js';
 import { isSignedZone } from '../seaport/zone.js';
+import { assertVerifiedOrTrusted } from './collection-check.js';
 import { ADDRESS_RE, assertCollectionAllowed, assertHolds, chainOf, GuardError, me, ORDER_ID_RE, probeConduit, setApprovalData, TOKEN_ID_RE, type Ctx } from './common.js';
 import { assertSafeForWeth } from './payment-processor.js';
 import { applyMinFloor, belowFloor, belowFloorLabel, fetchFloor } from './references.js';
@@ -97,6 +98,7 @@ export async function previewAcceptOffer(ctx: Ctx, input: { chainId: number; bid
     fetchFloor(ctx, chainId, guarded.contract),
     assertSafeForWeth(client, chainId, me(ctx), 'sale'),
   ]);
+  assertVerifiedOrTrusted(ctx.config, chainId, { address: guarded.contract, name: info?.name, verified: info?.verified });
   if (probe === 'blocked' && !throughSignedZone(guarded)) throw new GuardError('This collection blocks transfers through the OpenSea conduit, so the offer cannot be accepted here.');
   const floorNote = applyMinFloor(floor, guarded.amounts.sellerNetWei, ctx.config.minListFloorPct, chainId, 'Your payout from this offer', input.allowNoFloor === true);
   const royalty = await checkAcceptRoyalty(ctx, chainId, { contract: guarded.contract, consideration: guarded.bidOrder.consideration, offerWei: guarded.amounts.offerWei }, input.tokenId);

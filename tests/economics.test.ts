@@ -17,7 +17,9 @@ import {
   buildOpenSeaOrder,
   computeOpenSeaAmounts,
   OPENSEA_SIGNED_ZONE,
+  openSeaAllowedPrice,
   OpenSeaTwinError,
+  openSeaTwinUnitPrice,
   usableOpenSeaTerms,
   type TwinRoyalty,
 } from '../src/seaport/opensea.js';
@@ -173,10 +175,76 @@ describe('H1: OpenSea twin economics', () => {
       expect(summary.seller).toBeGreaterThanOrEqual(order.consideration[0]!.startAmount);
       const asked = (ETH + 7n) * quantity;
       expect(summary.total).toBeGreaterThan(asked);
-      expect(summary.total - asked).toBeLessThanOrEqual(asked / 5000n);
+      expect(summary.total).toBe(1001n * ETH / 1000n * quantity);
       const unraised = computeOpenSeaAmounts({ unitPriceWei: ETH + 7n, quantity, terms, offerer: TEST_ADDRESS });
       expect(unraised.seller).toBeLessThan(order.consideration[0]!.startAmount);
     }
+  });
+
+  it('rounds the copy price to four significant digits by the site\'s rule, never below the OSWiki price', () => {
+    expect(openSeaAllowedPrice(5822250000000000000000n)).toBe(5822000000000000000000n);
+    expect(openSeaAllowedPrice(45645000000000000000000n)).toBe(45650000000000000000000n);
+    expect(openSeaAllowedPrice(654210310642061n)).toBe(654200000000000n);
+    expect(openSeaAllowedPrice(89890000000000000n)).toBe(89890000000000000n);
+    expect(openSeaAllowedPrice(9999600000000000000n)).toBe(10000000000000000000n);
+    expect(openSeaAllowedPrice(1291400000000000000n, 1291400000000000000n)).toBe(1292000000000000000n);
+    expect(openSeaAllowedPrice(1291500000000000000n, 1291500000000000000n)).toBe(1292000000000000000n);
+    expect(openSeaAllowedPrice(9999n)).toBe(9999n);
+    expect(openSeaAllowedPrice(0n)).toBe(0n);
+
+    const terms = usableOpenSeaTerms(osTerms(), 1)!;
+    const unit = (price: bigint, markupBps = 0) => openSeaTwinUnitPrice(price, markupBps, price - price / 100n - price / 20n, terms, TEST_ADDRESS);
+    expect(unit(5822250000000000000000n)).toBe(5823000000000000000000n);
+    expect(unit(5822250000000000000000n, 200)).toBe(5939000000000000000000n);
+    expect(unit(752000000000000000n)).toBe(752000000000000000n);
+    expect(unit(1291500000000000000n)).toBe(1292000000000000000n);
+    expect(unit(1291500000000000000n, 200)).toBe(1317000000000000000n);
+  });
+
+  it('raises a four-digit price by whole OpenSea steps when its payout would be below the OSWiki one', () => {
+    const terms = usableOpenSeaTerms(osTerms({ creatorFees: [{ recipient: ROYALTY_RECIPIENT, bps: 501 }] }), 1)!;
+    const sellerUnit = ETH - ETH / 100n - ETH / 20n;
+    expect(computeOpenSeaAmounts({ unitPriceWei: ETH, quantity: 1n, terms, offerer: TEST_ADDRESS }).seller).toBeLessThan(sellerUnit);
+    expect(openSeaTwinUnitPrice(ETH, 0, sellerUnit, terms, TEST_ADDRESS)).toBe(1001n * ETH / 1000n);
+    expect(openSeaTwinUnitPrice(ETH, 0, 2n * ETH, terms, TEST_ADDRESS)).toBe(2128n * ETH / 1000n);
+    expect(() => openSeaTwinUnitPrice(ETH, 0, sellerUnit, { ...terms, feeBps: 10000 }, TEST_ADDRESS)).toThrow('OpenSea fees exceed the listing price');
+  });
+
+  it('signs the copy at the rounded price and leaves the OSWiki order at the price asked', async () => {
+    const h = harness({ env: { OSWIKI_CONFIRM_MODE: 'ai' } });
+    setupListing(h, { opensea: osTerms(), floor: 1 });
+    h.chain.approvals.add(COLLECTION);
+    const preview = await h.call('preview_listing', listArgs('1.2915', { crossListOpenSea: true }));
+    expect(preview.isError, preview.text).toBe(false);
+    expect(preview.text).toMatch(/\n {2}Also on OpenSea at +1\.292 ETH\n/);
+    expect(flat(preview.text)).toContain('(OpenSea takes at most four significant digits, so 1.2915 ETH became 1.292 ETH)');
+    expect(preview.text).not.toContain('raised from');
+    const result = await h.call('execute', { confirmId: confirmIdOf(preview.text) });
+    expect(result.isError, result.text).toBe(false);
+    const submit = h.api.requests.find(request => request.path === '/v1/orders/asks')!.body as { seaport: { parameters: Record<string, unknown> }; opensea: { parameters: Record<string, unknown> } };
+    const total = (order: OrderComponents) => order.consideration.reduce((sum, leg) => sum + leg.startAmount, 0n);
+    expect(total(pickOrderComponents(submit.seaport.parameters))).toBe(12915n * ETH / 10000n);
+    const twin = pickOrderComponents(submit.opensea.parameters);
+    expect(total(twin)).toBe(1292n * ETH / 1000n);
+    expect(twin.consideration.map(leg => leg.startAmount)).toEqual([1292n * ETH / 1000n * 94n / 100n, 1292n * ETH / 100000n, 1292n * ETH / 20000n]);
+  });
+
+  it('says which of the two moved the copy price: the four digits or the payout', async () => {
+    const h = harness();
+    setupListing(h, { opensea: osTerms(), floor: 1 });
+    const exact = await previewListing(h.ctx, listArgs('1.29', { crossListOpenSea: true }));
+    expect(exact.text).toMatch(/\n {2}Also on OpenSea at +1\.29 ETH\n/);
+    expect(exact.text).not.toMatch(/four significant digits|raised from/);
+    const marked = await previewListing(h.ctx, listArgs('1.2915', { crossListOpenSea: true, openSeaMarkupBps: 200 }));
+    expect(marked.text).toMatch(/\n {2}Also on OpenSea at +1\.317 ETH\n/);
+    expect(flat(marked.text)).toContain('(OpenSea takes at most four significant digits, so 1.31733 ETH became 1.317 ETH)');
+
+    const raised = harness();
+    setupListing(raised, { opensea: osTerms({ creatorFees: [{ recipient: ROYALTY_RECIPIENT, bps: 501 }] }), floor: 1 });
+    const dearer = await previewListing(raised.ctx, listArgs('1', { crossListOpenSea: true }));
+    expect(dearer.text).toMatch(/\n {2}Also on OpenSea at +1\.001 ETH\n/);
+    expect(flat(dearer.text)).toContain('(raised from 1 ETH so the OpenSea payout is not below the OSWiki one)');
+    expect(dearer.text).not.toContain('four significant digits');
   });
 
   it('assertOpenSeaTwin refuses a tampered twin', () => {

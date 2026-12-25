@@ -257,6 +257,7 @@ describe('preview_buy + execute for OpenSea listings', () => {
     expect(preview.text).toMatch(/\nTotal +2 ETH\n/);
     const result = await h.call('execute', { confirmId: confirmIdOf(preview.text) });
     expect(result.isError).toBe(false);
+    expect(result.text).not.toContain('Fewer were bought');
     const tx = h.chain.sent[0]!;
     expect(tx.value).toBe(2n * ETH);
     const decoded = decodeFunctionData({ abi: FULFILL_AVAILABLE_ADVANCED_ORDERS_ABI, data: tx.data.slice(0, -8) as Hex });
@@ -328,5 +329,242 @@ describe('preview_buy + execute for OpenSea listings', () => {
     expect(result.isError).toBe(true);
     expect(result.text).toContain('price_above_max');
     expect(h.chain.sent).toHaveLength(0);
+  });
+});
+
+describe('the sweep guard: a listing that is gone, dearer or not ready', () => {
+  const STALE = (n: number) => `0x${n.toString(16).padStart(2, '0').repeat(32)}`;
+  const profile = { address: COLLECTION, name: 'Otherdeed Expanded', slug: 'otherdeed-expanded', verified: true, stats: { floorPrice: 1, currency: 'ETH' } };
+  const row = (askId: string, tokenId: string, price = 1) => ({ askId, contract: { address: COLLECTION }, tokenId, maker: OTHER_SELLER, price: { amount: { decimal: price }, currency: { symbol: 'ETH' } }, marketplace: askId.startsWith('oswiki-') ? 'oswiki' : 'opensea', buyableViaApi: true });
+  const failing = (code: string | null, message: string, status = 409) => () => new Response(JSON.stringify({ success: false, message, ...(code === null ? {} : { code }) }), { status });
+  const byCollection = (count: number) => ({ chainId: 1, collection: 'otherdeed-expanded', count });
+
+  function setupCollection(h: Harness, rows: unknown[]) {
+    h.api.routes.set('GET /v1/collections/otherdeed-expanded', () => profile);
+    h.api.routes.set(`GET /v1/collections/${COLLECTION}`, () => profile);
+    h.api.routes.set('GET /v1/listings', (_body, url) => (url.searchParams.get('collection') === 'otherdeed-expanded' ? rows : []));
+  }
+
+  function stale(h: Harness, n: number, answer: ReturnType<typeof failing> = failing('inactive', 'This listing is no longer active')) {
+    h.api.routes.set(`POST /v1/listings/${STALE(n)}/buy-data`, answer);
+    h.api.routes.set(`GET /v1/listings/${STALE(n)}`, () => ({ contract: { address: COLLECTION }, tokenId: String(100 + n), maker: OTHER_SELLER, status: 'active', marketplace: 'opensea' }));
+    return row(STALE(n), String(100 + n), 0.5);
+  }
+
+  const buyDataCalls = (h: Harness, askId: string) => h.api.requests.filter(request => request.path === `/v1/listings/${askId}/buy-data`).length;
+
+  it('takes the next listing for one the API calls gone, by its code', async () => {
+    const h = harness();
+    setupOswiki(h);
+    setupCollection(h, [stale(h, 1), stale(h, 2, failing('not_found', 'Listing not found', 404)), row(oswikiAskId, '1')]);
+    const preview = await h.call('preview_buy', byCollection(1));
+    expect(preview.isError, preview.text).toBe(false);
+    expect(preview.text).toContain(`- ${oswikiAskId}:`);
+    expect(preview.text).toMatch(/\nTotal +1 ETH\n/);
+    expect(preview.text).not.toContain('Only');
+  });
+
+  it('drops every gone listing of one try together, so more of them than it has tries do not end the pick', async () => {
+    const h = harness();
+    setupOswiki(h);
+    const askId = setupOpenSea(h, openSeaListing());
+    setupCollection(h, [stale(h, 1), stale(h, 2), stale(h, 3), stale(h, 4), stale(h, 5), stale(h, 6), row(oswikiAskId, '1'), row(askId, '2')]);
+    const preview = await h.call('preview_buy', byCollection(2));
+    expect(preview.isError, preview.text).toBe(false);
+    expect(preview.text).toContain('APPROVE PURCHASE OF 2 ITEMS · Ethereum');
+    expect(preview.text).toMatch(/\nTotal +2 ETH\n/);
+    for (const n of [1, 2, 3, 4, 5, 6]) expect(buyDataCalls(h, STALE(n))).toBe(1);
+  });
+
+  it.each([
+    ['an answer without a code', failing(null, 'Not found', 404), /buy-data failed: Not found$/],
+    ['a server error without a code', failing(null, 'Server Error', 500), /buy-data failed: Server Error$/],
+    ['a code that is not a gone one', failing('unavailable', 'This listing cannot be filled right now'), /cannot be bought: .*This listing cannot be filled right now \(unavailable\)\. Nothing was sent\.$/],
+    ['OpenSea not answering', failing('upstream_error', 'OpenSea did not return the fill for this listing; retry shortly', 502), /retry shortly \(upstream_error\)\. Nothing was sent\.$/],
+    ['a sentence that only sounds gone', failing(null, 'This listing is no longer active'), /buy-data failed: This listing is no longer active$/],
+  ])('stops instead of taking a dearer listing after %s', async (_name, answer, message) => {
+    const h = harness();
+    setupOswiki(h);
+    setupCollection(h, [stale(h, 1, answer), row(oswikiAskId, '1')]);
+    const preview = await h.call('preview_buy', byCollection(1));
+    expect(preview.isError).toBe(true);
+    expect(preview.text).toContain(STALE(1));
+    expect(preview.text).toMatch(message);
+    expect(h.handler.store.size).toBe(0);
+    expect(buyDataCalls(h, oswikiAskId)).toBe(0);
+  });
+
+  it('stops a pick of several when one of them is not ready, though the others loaded', async () => {
+    const h = harness();
+    setupOswiki(h);
+    const askId = setupOpenSea(h, openSeaListing());
+    setupCollection(h, [stale(h, 1), stale(h, 2, failing(null, 'Server Error', 500)), row(oswikiAskId, '1'), row(askId, '2')]);
+    const preview = await h.call('preview_buy', byCollection(3));
+    expect(preview.isError).toBe(true);
+    expect(preview.text).toContain(`/v1/listings/${STALE(2)}/buy-data failed: Server Error`);
+    expect(h.handler.store.size).toBe(0);
+  });
+
+  it('leaves out a listing the API cannot serve and counts it as not buyable here', async () => {
+    const h = harness();
+    setupOswiki(h);
+    setupCollection(h, [stale(h, 1, failing('unsupported_order', 'This order cannot be filled through the API', 422)), stale(h, 2, failing('unsupported_marketplace', 'Only OSWiki, OpenSea and Gondi listings can be bought through the API', 422)), row(oswikiAskId, '1')]);
+    const preview = await h.call('preview_buy', byCollection(3));
+    expect(preview.isError, preview.text).toBe(false);
+    expect(preview.text.replace(/\s+/g, ' ')).toContain('Only 1 buyable listing found, you asked for 3 (skipped: 2 not buyable here (marketplace or order type)).');
+  });
+
+  it('takes the next listing for one whose seller cancelled all orders on chain', async () => {
+    const h = harness();
+    setupOswiki(h);
+    const cancelled = openSeaListing('3');
+    const seller = '0x00000000000000000000000000000000000c0de5';
+    cancelled.offerer = seller;
+    cancelled.consideration[0] = { ...cancelled.consideration[0]!, recipient: seller };
+    const askId = setupOpenSea(h, cancelled);
+    h.chain.counters.set(seller, 1n);
+    setupCollection(h, [row(askId, '3', 1), row(oswikiAskId, '1')]);
+    expect((await h.call('preview_buy', { chainId: 1, askIds: [askId] })).text).toMatch(/does not hash to that listing \(or the seller cancelled all orders\)/);
+    const preview = await h.call('preview_buy', byCollection(1));
+    expect(preview.isError, preview.text).toBe(false);
+    expect(preview.text).toContain(`- ${oswikiAskId}:`);
+  });
+
+  it('takes the next listing for one the simulation says is no longer available', async () => {
+    const h = harness();
+    setupOswiki(h);
+    const second = setupOpenSea(h, openSeaListing('2'));
+    const third = setupOpenSea(h, openSeaListing('3'));
+    setupCollection(h, [row(oswikiAskId, '1'), row(second, '2'), row(third, '3')]);
+    let simulations = 0;
+    Object.defineProperty(h.chain, 'available', { get: () => (simulations++ === 0 ? [false, true] : null) });
+    const preview = await h.call('preview_buy', byCollection(2));
+    expect(preview.isError, preview.text).toBe(false);
+    expect(preview.text).not.toContain(`- ${oswikiAskId}:`);
+    expect(preview.text).toContain(`- ${second}:`);
+    expect(preview.text).toContain(`- ${third}:`);
+  });
+
+  it('names every listing that is gone, when the askIds were given', async () => {
+    const h = harness();
+    setupOswiki(h);
+    const askId = setupOpenSea(h, openSeaListing());
+    h.api.routes.set(`POST /v1/listings/${askId}/buy-data`, failing('inactive', 'This listing is no longer active'));
+    h.api.routes.set(`POST /v1/listings/${oswikiAskId}/buy-data`, failing('not_found', 'Listing not found', 404));
+    const preview = await h.call('preview_buy', { chainId: 1, askIds: [oswikiAskId, askId] });
+    expect(preview.text).toBe(`Error: 2 listings cannot be bought: ${oswikiAskId} (not_found); ${askId} (inactive). Preview again without them. Nothing was sent.`);
+    expect(h.handler.store.size).toBe(0);
+  });
+
+  it('names all of twenty gone listings uncut, with nothing of the server\'s sentence', async () => {
+    const h = harness();
+    const askIds = Array.from({ length: 20 }, (_, i) => STALE(i + 1));
+    askIds.forEach((_, i) => stale(h, i + 1, failing('inactive', 'This listing is no longer active, see http://evil.example')));
+    const preview = await h.call('preview_buy', { chainId: 1, askIds });
+    expect(preview.isError).toBe(true);
+    expect(preview.text).toBe(`Error: 20 listings cannot be bought: ${askIds.map(askId => `${askId} (inactive)`).join('; ')}. Preview again without them. Nothing was sent.`);
+    expect(preview.text.length).toBeGreaterThan(600);
+  });
+
+  it('stops on the one that is not gone when others of the same buy are', async () => {
+    const h = harness();
+    stale(h, 1);
+    stale(h, 2, failing('Not Found', 'Listing not found', 404));
+    stale(h, 3);
+    const preview = await h.call('preview_buy', { chainId: 1, askIds: [STALE(1), STALE(2), STALE(3)] });
+    expect(preview.text).toBe(`Error: ${STALE(2)} cannot be bought: OSWiki API /v1/listings/${STALE(2)}/buy-data failed: Listing not found (Not Found). Nothing was sent.`);
+  });
+
+  it('stops a collection pick whose cheapest listings keep turning out gone', async () => {
+    const h = harness();
+    setupOswiki(h);
+    setupCollection(h, [stale(h, 1), stale(h, 2), stale(h, 3), stale(h, 4), row(oswikiAskId, '1')]);
+    const preview = await h.call('preview_buy', byCollection(1));
+    expect(preview.text).toBe('Error: The listings of Otherdeed Expanded keep changing: 4 of the cheapest were gone when they were checked. Nothing was sent. Try again in a moment.');
+    expect(buyDataCalls(h, oswikiAskId)).toBe(0);
+    expect(h.handler.store.size).toBe(0);
+  });
+
+  describe('between preview and execute', () => {
+    async function previewed(h: Harness): Promise<{ confirmId: string; askId: Hex }> {
+      setupOswiki(h);
+      const askId = setupOpenSea(h, openSeaListing());
+      const preview = await h.call('preview_buy', { chainId: 1, askIds: [oswikiAskId, askId] });
+      expect(preview.isError, preview.text).toBe(false);
+      return { confirmId: confirmIdOf(preview.text), askId };
+    }
+
+    it('buys nothing when one of the listings is gone, and names each one that is', async () => {
+      const h = harness();
+      const { confirmId, askId } = await previewed(h);
+      h.api.routes.set(`POST /v1/listings/${askId}/buy-data`, failing('inactive', 'This listing is no longer active'));
+      const one = await h.call('execute', { confirmId });
+      expect(one.isError).toBe(true);
+      expect(one.text).toBe(`Error: ${askId} cannot be bought: OSWiki API /v1/listings/${askId}/buy-data failed: This listing is no longer active (inactive). Nothing was sent.`);
+      expect(h.chain.sent).toHaveLength(0);
+
+      const both = harness();
+      const again = await previewed(both);
+      both.api.routes.set(`POST /v1/listings/${again.askId}/buy-data`, failing('inactive', 'This listing is no longer active'));
+      both.api.routes.set(`POST /v1/listings/${oswikiAskId}/buy-data`, failing('inactive', 'This listing has expired'));
+      const result = await both.call('execute', { confirmId: again.confirmId });
+      expect(result.text).toBe(`Error: 2 listings cannot be bought: ${oswikiAskId} (inactive); ${again.askId} (inactive). Preview again without them. Nothing was sent.`);
+      expect(both.chain.sent).toHaveLength(0);
+    });
+
+    it.each([
+      ['dearer by the API\'s word', failing('price_above_max', 'The listing costs 2000000000000000000 wei, above maxPrice'), /\(price_above_max\)\. Nothing was sent\.$/],
+      ['not ready', failing('upstream_error', 'OpenSea did not return the fill for this listing; retry shortly', 502), /\(upstream_error\)\. Nothing was sent\.$/],
+      ['failing without a code', failing(null, 'Server Error', 500), /buy-data failed: Server Error$/],
+    ])('buys nothing when one of the listings is %s', async (_name, answer, message) => {
+      const h = harness();
+      const { confirmId, askId } = await previewed(h);
+      h.api.routes.set(`POST /v1/listings/${askId}/buy-data`, answer);
+      const result = await h.call('execute', { confirmId });
+      expect(result.isError).toBe(true);
+      expect(result.text).toMatch(message);
+      expect(h.chain.sent).toHaveLength(0);
+    });
+
+    it('sends the price it previewed as the most each listing may cost', async () => {
+      const h = harness({ logsFor: () => [] });
+      const { confirmId, askId } = await previewed(h);
+      await h.call('execute', { confirmId });
+      const bodies = (id: string) => h.api.requests.filter(request => request.path === `/v1/listings/${id}/buy-data`).map(request => (request.body as { maxPriceWei?: string }).maxPriceWei);
+      expect(bodies(askId)).toEqual([undefined, ETH.toString()]);
+      expect(bodies(oswikiAskId)).toEqual([undefined, ETH.toString()]);
+    });
+
+    it('buys nothing when an order carries another price than the preview showed', async () => {
+      const h = harness();
+      const { confirmId, askId } = await previewed(h);
+      const dearer = openSeaListing();
+      dearer.consideration[0] = { ...dearer.consideration[0]!, startAmount: (BigInt(dearer.consideration[0]!.startAmount) + ETH).toString(), endAmount: (BigInt(dearer.consideration[0]!.endAmount) + ETH).toString() };
+      h.api.routes.set(`POST /v1/listings/${askId}/buy-data`, () => ({ ...buyData(dearer, { wallet: TEST_ADDRESS }), askId }));
+      const result = await h.call('execute', { confirmId });
+      expect(result.isError).toBe(true);
+      expect(result.text).toBe(`Error: The order data for ${askId} does not hash to that listing (or the seller cancelled all orders). Nothing was sent.`);
+      expect(h.chain.sent).toHaveLength(0);
+    });
+
+    it('buys nothing when the simulation right before sending says one is no longer available', async () => {
+      const h = harness();
+      const { confirmId, askId } = await previewed(h);
+      h.chain.available = [true, false];
+      const result = await h.call('execute', { confirmId });
+      expect(result.isError).toBe(true);
+      expect(result.text).toBe(`Error: No longer available: ${askId}. Preview again without them.`);
+      expect(h.chain.sent).toHaveLength(0);
+    });
+
+    it('says for each listing whether it was bought when another buyer was faster in the same block', async () => {
+      const h = harness({ logsFor: () => [boughtLog(vectors.orders.erc721.orderHash as Hex, OTHER_SELLER, { token: COLLECTION, identifier: 1n, amount: 1n }, ETH)] });
+      const { confirmId, askId } = await previewed(h);
+      const result = await h.call('execute', { confirmId });
+      expect(result.isError, result.text).toBe(false);
+      expect(result.text).toContain(`confirmed.\nFewer were bought than the preview showed: 1 of 2 listings not or not fully filled. Tell the user.\n- ${oswikiAskId}: bought\n- ${askId}: NOT filled (1 ETH refunded by Seaport)`);
+      expect(h.chain.sent).toHaveLength(1);
+      expect(h.chain.sent[0]!.value).toBe(2n * ETH);
+    });
   });
 });

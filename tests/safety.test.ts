@@ -19,7 +19,7 @@ import { INLINE_KEY_MESSAGE, loadWallet } from '../src/secret.js';
 import { CARD_TRAILER, chargeOf, CONFIRM_MODE_HELP, createSignServer, createToolHandler, elicitationConfirmer, NO_HUMAN_CONFIRMER, serverInstructions, toolDefinitions, withSignal, type HumanConfirmer } from '../src/server.js';
 import { AI_MODE_WITH_DIALOG } from '../src/flows/limits.js';
 import { confirmLine } from '../src/flows/status.js';
-import { SettingsStore } from '../src/settings.js';
+import { clearOverrides, SETTINGS_KEPT_WARNING, SettingsChangedError, settingsMacKey, SettingsStore, writeOverrides } from '../src/settings.js';
 import { LOCK_STALE_MS, StateLockError, TradeState, type PendingTx } from '../src/state.js';
 import vectors from './fixtures/seaport-vectors.json' with { type: 'json' };
 import { cancelLogs, COLLECTION, confirmIdOf, ETH, fulfilledLog, harness, MAINNET_FEE_RECIPIENT, makeTransport, newChainState, OTHER_SELLER, TEST_ADDRESS, TEST_KEY, testKeyFile, type Harness } from './helpers.js';
@@ -37,6 +37,10 @@ function setupBuy(h: Harness) {
     orderData: { parameters: vectors.orders.erc721.parameters, signature: vectors.orders.erc721.signature, numerator: 1, denominator: 1, extraData: '0x' },
   }));
   h.api.routes.set(`GET /v1/listings/${vectorAskId}`, () => ({ contract: { address: COLLECTION }, tokenId: '1', maker: OTHER_SELLER, status: 'active' }));
+}
+
+function verifiedCollection(h: Harness) {
+  h.api.routes.set(`GET /v1/collections/${COLLECTION}`, () => ({ address: COLLECTION, name: 'Otherdeed Expanded', verified: true, stats: { floorPrice: 1, currency: 'ETH' } }));
 }
 
 function ownListing(tokenId: string) {
@@ -95,6 +99,7 @@ describe('human confirmation (H2)', () => {
     const dialog = recorder('declined');
     h.handler.confirmer = dialog;
     setupBuy(h);
+    verifiedCollection(h);
     const text = await previewBuy(h);
     expect(text).toContain('CONFIRMATION OFF (OSWIKI_CONFIRM_MODE=off)');
     expect(text).toContain('Confirmation is off: you may execute when the user asked for this trade or gave a standing instruction that covers it; stay within the limits; report every executed trade to the user.');
@@ -120,6 +125,7 @@ describe('human confirmation (H2)', () => {
   it('off mode over a real MCP connection: no elicitation, no requiresUserInteraction, off instructions', async () => {
     const h = harness({ env: { OSWIKI_CONFIRM_MODE: 'off' }, logsFor: () => [fulfilledLog(vectorHash, OTHER_SELLER)] });
     setupBuy(h);
+    verifiedCollection(h);
     const server = createSignServer(h.handler);
     const client = new Client({ name: 'test', version: '1.0.0' }, { capabilities: { elicitation: { form: {} } } });
     let elicited = 0;
@@ -400,6 +406,178 @@ describe('update_limits', () => {
   });
 });
 
+describe('settings are read again before every preview, execute and update (L597)', () => {
+  function twoClients(env: Record<string, string> = {}): { first: Harness; second: Harness; file: string } {
+    const first = harness({ env });
+    const second = harness({ env: { ...env, OSWIKI_SIGN_STATE_DIR: first.ctx.config.stateDir } });
+    for (const h of [first, second]) {
+      h.handler.confirmer = recorder();
+      setupBuy(h);
+      verifiedCollection(h);
+    }
+    return { first, second, file: join(first.ctx.config.stateDir, 'settings.json') };
+  }
+
+  const freshStore = (h: Harness) => SettingsStore.fromEnv({ OSWIKI_SIGN_STATE_DIR: h.ctx.config.stateDir, OSWIKI_MAX_BUY_ETH: '1000' }, loadWallet({ OSWIKI_WALLET_KEY_FILE: testKeyFile() }).stateKey);
+
+  it('autonomous mode switched off in one client asks the dialog in the other, for a preview made before too', async () => {
+    const { first, second } = twoClients({ OSWIKI_CONFIRM_MODE: 'off' });
+    const changed = vi.fn();
+    second.handler.onConfigChange = changed;
+    const before = await previewBuy(second);
+    expect(before).toContain('AUTONOMOUS - CONFIRMATION OFF');
+    expect((await first.call('update_limits', { confirmMode: 'human' })).isError).toBe(false);
+
+    const decline = recorder('declined');
+    second.handler.confirmer = decline;
+    const executed = await second.call('execute', { confirmId: confirmIdOf(before) });
+    expect(executed.isError).toBe(true);
+    expect(executed.text).toMatch(/did not approve the trade in the confirmation dialog/);
+    expect(decline.asked).toHaveLength(1);
+    expect(second.chain.sent).toHaveLength(0);
+    expect(second.handler.confirmMode).toBe('human');
+    expect(changed).toHaveBeenCalledTimes(1);
+
+    const after = await previewBuy(second);
+    expect(after).not.toContain('AUTONOMOUS');
+    expect(after).toContain('asks the user to approve this exact trade');
+    expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  it('a limit lowered in one client holds in the other at the next preview and at the execute of an older preview', async () => {
+    const { first, second } = twoClients();
+    const before = await previewBuy(second);
+    expect((await first.call('update_limits', { maxBuyEth: '0.5' })).isError).toBe(false);
+    const executed = await second.call('execute', { confirmId: confirmIdOf(before) });
+    expect(executed.isError).toBe(true);
+    expect(executed.text).toMatch(/above the per-trade limit of 0\.5 ETH/);
+    expect(second.chain.sent).toHaveLength(0);
+    expect((await second.call('preview_buy', { chainId: 1, askIds: [vectorAskId] })).text).toMatch(/above the per-trade limit of 0\.5 ETH/);
+    expect((await second.call('wallet_status')).text).toContain('- OSWIKI_MAX_BUY_ETH=0.5 (chat)');
+  });
+
+  it('a later change in the other client keeps the first one and shows only its own lines', async () => {
+    const { first, second } = twoClients({ OSWIKI_CONFIRM_MODE: 'off' });
+    await first.call('update_limits', { maxBuyEth: '0.5', confirmMode: 'human' });
+    const approve = recorder();
+    second.handler.confirmer = approve;
+    expect((await second.call('update_limits', { maxTradesPerDay: 10 })).isError).toBe(false);
+    expect(approve.asked[0]).toContain('- OSWIKI_MAX_TRADES_PER_DAY: 50 -> 10');
+    expect(approve.asked[0]).not.toContain('OSWIKI_MAX_BUY_ETH');
+    expect(approve.asked[0]).not.toContain('OSWIKI_CONFIRM_MODE');
+    const stored = freshStore(first).load();
+    expect(stored.maxBuyWei[1]).toBe(ETH / 2n);
+    expect(stored.confirmMode).toBe('human');
+    expect(stored.maxTradesPerDay).toBe(10);
+    expect((await first.call('wallet_status')).text).toContain('- OSWIKI_MAX_TRADES_PER_DAY=10 (chat)');
+  });
+
+  it('says so when the value asked for is already in force through the other client', async () => {
+    const { first, second } = twoClients();
+    await first.call('update_limits', { maxBuyEth: '0.5' });
+    const approve = recorder();
+    second.handler.confirmer = approve;
+    expect((await second.call('update_limits', { maxBuyEth: '0.5' })).text).toMatch(/^Nothing to change: these values are already in force\./);
+    expect(approve.asked).toHaveLength(0);
+  });
+
+  it('refuses a change whose dialog was open while another client changed the settings', async () => {
+    const { first, second, file } = twoClients();
+    second.handler.confirmer = {
+      available: () => true,
+      ask: async () => {
+        expect((await first.call('update_limits', { maxBuyEth: '0.5' })).isError).toBe(false);
+        return 'confirmed';
+      },
+    };
+    const stored = () => readFileSync(file, 'utf8');
+    const late = await second.call('update_limits', { maxTradesPerDay: 10 });
+    expect(late.isError).toBe(true);
+    expect(late.text).toBe('Error: The settings were changed from another AI client or by setup while the dialog was open, so this change was not applied. Nothing was changed. Call update_limits again to see the values now in force.');
+    expect(stored()).toContain('"OSWIKI_MAX_BUY_ETH":"0.5"');
+    expect(stored()).not.toContain('OSWIKI_MAX_TRADES_PER_DAY');
+    second.handler.confirmer = recorder();
+    expect((await second.call('update_limits', { maxTradesPerDay: 10 })).isError).toBe(false);
+    const both = freshStore(first).load();
+    expect(both.maxBuyWei[1]).toBe(ETH / 2n);
+    expect(both.maxTradesPerDay).toBe(10);
+  });
+
+  it('a file that fails its check never loosens a limit or the mode of a running client', async () => {
+    const { first, second, file } = twoClients();
+    await first.call('update_limits', { maxBuyEth: '0.5' });
+    expect((await second.call('preview_buy', { chainId: 1, askIds: [vectorAskId] })).text).toMatch(/per-trade limit of 0\.5 ETH/);
+    const signed = readFileSync(file, 'utf8');
+
+    for (const broken of [signed.replace('"0.5"', '"9000"'), signed.replace('"OSWIKI_MAX_BUY_ETH":"0.5"', '"OSWIKI_MAX_BUY_ETH":"0.5","OSWIKI_CONFIRM_MODE":"off"'), '{not json']) {
+      writeFileSync(file, broken);
+      expect((await second.call('preview_buy', { chainId: 1, askIds: [vectorAskId] })).text).toMatch(/per-trade limit of 0\.5 ETH/);
+      expect(second.ctx.config.maxBuyWei[1]).toBe(ETH / 2n);
+      expect(second.handler.confirmMode).toBe('human');
+      expect(second.settings.overrides).toEqual({ OSWIKI_MAX_BUY_ETH: '0.5' });
+      expect(second.settings.warning).toBe(SETTINGS_KEPT_WARNING);
+    }
+    const status = (await second.call('wallet_status')).text;
+    expect(status).toContain(SETTINGS_KEPT_WARNING);
+    expect(status).toContain('- OSWIKI_MAX_BUY_ETH=0.5 (chat)');
+
+    expect((await second.call('update_limits', { maxTradesPerDay: 10 })).isError).toBe(false);
+    expect(second.settings.warning).toBeNull();
+    const repaired = freshStore(first);
+    expect(repaired.load().maxBuyWei[1]).toBe(ETH / 2n);
+    expect(repaired.load().maxTradesPerDay).toBe(10);
+    expect(repaired.warning).toBeNull();
+  });
+
+  it('keeps the settings in force when the file holds a signed value that no longer parses', () => {
+    const h = harness();
+    const store = freshStore(h);
+    const inForce = store.load();
+    writeOverrides(h.ctx.config.stateDir, settingsMacKey(loadWallet({ OSWIKI_WALLET_KEY_FILE: testKeyFile() }).stateKey), { OSWIKI_CONFIRM_MODE: 'never' });
+    expect(store.reload(inForce)).toBe(inForce);
+    expect(store.overrides).toEqual({});
+    expect(store.warning).toBe(SETTINGS_KEPT_WARNING);
+  });
+
+  it('keeps the start-up warning of a client that began with a broken file', async () => {
+    const h = harness();
+    writeFileSync(join(h.ctx.config.stateDir, 'settings.json'), '{not json');
+    const store = freshStore(h);
+    const atStart = store.load();
+    expect(store.warning).toMatch(/failed its integrity check, so the limits changed from the chat are ignored; the setup\/env values apply/);
+    expect(store.reload(atStart)).toBe(atStart);
+    expect(store.warning).toMatch(/the setup\/env values apply/);
+  });
+
+  it('takes the setup values again once setup cleared the chat changes', async () => {
+    const { first, second, file } = twoClients();
+    await first.call('update_limits', { maxBuyEth: '0.5' });
+    expect((await second.call('preview_buy', { chainId: 1, askIds: [vectorAskId] })).isError).toBe(true);
+    clearOverrides(first.ctx.config.stateDir);
+    expect(existsSync(file)).toBe(false);
+    expect((await second.call('preview_buy', { chainId: 1, askIds: [vectorAskId] })).isError).toBe(false);
+    expect(second.ctx.config.maxBuyWei[1]).toBe(1000n * ETH);
+    expect(second.settings.warning).toBeNull();
+  });
+
+  it('SettingsStore.save refuses a base the file no longer holds and writes over a file that fails its check', () => {
+    const h = harness();
+    const one = freshStore(h);
+    const two = freshStore(h);
+    one.load();
+    two.load();
+    one.save({ OSWIKI_MAX_BUY_ETH: '0.5' }, {});
+    expect(() => two.save({ OSWIKI_MAX_TRADES_PER_DAY: '10' }, {})).toThrow(SettingsChangedError);
+    expect(freshStore(h).load().maxTradesPerDay).toBe(50);
+    const file = join(h.ctx.config.stateDir, 'settings.json');
+    writeFileSync(file, readFileSync(file, 'utf8').replace('"0.5"', '"9000"'));
+    expect(two.save({ OSWIKI_MAX_TRADES_PER_DAY: '10' }, {}).maxTradesPerDay).toBe(10);
+    const stored = freshStore(h);
+    expect(stored.load().maxBuyWei[1]).toBe(1000n * ETH);
+    expect(stored.warning).toBeNull();
+  });
+});
+
 describe('confirmation modes are unambiguous (0.2.2)', () => {
   const trailerOf = (text: string) => text.slice(text.indexOf(CARD_TRAILER));
 
@@ -457,6 +635,7 @@ describe('confirmation modes are unambiguous (0.2.2)', () => {
       const approve = recorder();
       h.handler.confirmer = dialog ? approve : NO_HUMAN_CONFIRMER;
       setupBuy(h);
+      verifiedCollection(h);
       const text = await previewBuy(h);
       const trailer = trailerOf(text);
       expect(trailer, `${mode}/${dialog}`).toMatch(has);

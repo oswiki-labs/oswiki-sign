@@ -11,7 +11,7 @@ import { assertGondiSeaportOrder, GondiOrderGuardError } from '../seaport/gondi-
 import { readSeaportCounter } from '../seaport/listing.js';
 import { assertOpenSeaSeaportOrder } from '../seaport/opensea-buy.js';
 import { hashOrderComponents } from '../seaport/sign.js';
-import { checkBuyCollection, PRICE_OVER_FLOOR_FACTOR, type CollectionCheck } from './collection-check.js';
+import { assertVerifiedOrTrusted, checkBuyCollection, PRICE_OVER_FLOOR_FACTOR, type CollectionCheck } from './collection-check.js';
 import { assertBuyingEnabled, assertCollectionAllowed, assertMaxBuy, chainOf, GuardError, me, type Ctx } from './common.js';
 import { boundedAllowance, ownOpenOffersWei } from './offer.js';
 import { assertSafeReceiver } from './payment-processor.js';
@@ -49,6 +49,40 @@ export interface BuyPlan {
   wrappedValue: bigint;
   /** Set when the preview found the wrapped-native allowance to Seaport too low. */
   requiredAllowanceWei: bigint | null;
+}
+
+/** /v1 codes of a listing that is over for good. Every other failure, with a code or without one, is not gone. */
+const GONE_CODES: ReadonlySet<string> = new Set(['inactive', 'not_found']);
+const UNSUPPORTED_CODES: ReadonlySet<string> = new Set(['unsupported_marketplace', 'unsupported_order']);
+
+/** A listing that is over (`gone`), cannot be bought here (`unsupported`) or is this wallet's (`own`): a collection buy takes the next one instead. */
+const SKIP_LABEL = { gone: 'no longer available', unsupported: 'not buyable here', own: 'your own listing' } as const;
+
+export class SkippedListingError extends GuardError {
+  /** `label` is our own text or one of the codes above: it reaches the AI uncut. */
+  constructor(readonly askId: string, readonly why: keyof typeof SKIP_LABEL, message: string, readonly label: string = SKIP_LABEL[why]) {
+    super(message);
+    this.name = 'SkippedListingError';
+  }
+}
+
+/**
+ * Every listing of one purchase that has to be left out, together, so a collection buy drops them in one go.
+ * With `whole` the message holds only our own text and the askIds, and must reach the AI uncut: it names up to 20 listings.
+ */
+export class LeftOutListingsError extends GuardError {
+  readonly refused: GondiOrderGuardError[];
+  readonly skipped: SkippedListingError[];
+  readonly whole: boolean;
+
+  constructor(failures: Array<GondiOrderGuardError | SkippedListingError>, ownText?: string) {
+    const named = failures.map(err => `${err.askId} (${err instanceof SkippedListingError ? err.label : err.reason})`);
+    super(ownText ?? (failures.length === 1 ? failures[0]!.message : `${failures.length} listings cannot be bought: ${named.join('; ')}. Preview again without them. Nothing was sent.`));
+    this.name = 'LeftOutListingsError';
+    this.whole = ownText !== undefined || failures.length > 1;
+    this.refused = failures.filter((err): err is GondiOrderGuardError => err instanceof GondiOrderGuardError);
+    this.skipped = failures.filter((err): err is SkippedListingError => err instanceof SkippedListingError);
+  }
 }
 
 export interface LoadedOrder extends BuyEntry {
@@ -94,8 +128,10 @@ async function fetchBuyData(ctx: Ctx, chainId: SupportedChainId, askId: string, 
     const [data, meta] = await Promise.all([ctx.api.buyData(chainId, askId, me(ctx), maxPriceWei), ctx.api.listing(chainId, askId)]);
     return [(data ?? {}) as Record<string, unknown>, meta];
   } catch (err) {
-    if (err instanceof ApiError && err.code) throw new GuardError(`${askId} cannot be bought: ${err.message}. Nothing was sent.`);
-    throw err;
+    if (!(err instanceof ApiError) || !err.code) throw err;
+    const message = `${askId} cannot be bought: ${err.message}. Nothing was sent.`;
+    const why = GONE_CODES.has(err.code) ? 'gone' : UNSUPPORTED_CODES.has(err.code) ? 'unsupported' : null;
+    throw why ? new SkippedListingError(askId, why, message, err.code) : new GuardError(message);
   }
 }
 
@@ -105,7 +141,7 @@ export async function loadOrder(ctx: Ctx, chainId: SupportedChainId, askId: stri
   const [data, meta] = await fetchBuyData(ctx, chainId, askId, maxPriceWei);
   const nowSeconds = BigInt(Math.floor(ctx.now() / 1000));
   const nft = () => {
-    if (!meta.contract || !meta.tokenId || meta.contract === 'invalid' || meta.tokenId === 'invalid') throw new GuardError(`The OSWiki API did not say which NFT ${askId} sells. Nothing was sent.`);
+    if (!meta.contract || !meta.tokenId || meta.contract === 'invalid' || meta.tokenId === 'invalid') throw new SkippedListingError(askId, 'unsupported', `The OSWiki API did not say which NFT ${askId} sells. Nothing was sent.`);
     return { contract: meta.contract, tokenId: meta.tokenId, wallet: me(ctx), nowSeconds };
   };
   let guarded: { order: SeaportAdvancedOrder; value: bigint; currency: BuyCurrency; fees: LoadedOrder['fees'] };
@@ -121,11 +157,11 @@ export async function loadOrder(ctx: Ctx, chainId: SupportedChainId, askId: stri
   }
   const params = guarded.order.parameters;
   const offerer = params.offerer;
-  if (offerer === me(ctx)) throw new GuardError(`${askId} is this wallet's own listing.`);
+  if (offerer === me(ctx)) throw new SkippedListingError(askId, 'own', `${askId} is this wallet's own listing.`);
   const counter = await readSeaportCounter(ctx.chains.client(chainId), offerer);
   const { totalOriginalConsiderationItems: _total, ...components } = params;
   const orderHash = hashOrderComponents({ ...components, counter });
-  if (orderHashFromAskId(askId) !== orderHash) throw new GuardError(`The order data for ${askId} does not hash to that listing (or the seller cancelled all orders). Nothing was sent.`);
+  if (orderHashFromAskId(askId) !== orderHash) throw new SkippedListingError(askId, 'gone', `The order data for ${askId} does not hash to that listing (or the seller cancelled all orders). Nothing was sent.`, 'the order data does not hash to it, or the seller cancelled all orders');
   const item = params.offer[0]!;
   return {
     askId,
@@ -141,20 +177,13 @@ export async function loadOrder(ctx: Ctx, chainId: SupportedChainId, askId: stri
   };
 }
 
-/** All refused Gondi listings of one purchase together, so a collection buy can leave them out in one go. */
-export class RefusedGondiListingsError extends Error {
-  constructor(readonly refused: GondiOrderGuardError[]) {
-    super(refused.map(err => err.message).join(' '));
-    this.name = 'RefusedGondiListingsError';
-  }
-}
-
-async function loadOrders(ctx: Ctx, chainId: SupportedChainId, askIds: string[]): Promise<LoadedOrder[]> {
-  const results = await Promise.allSettled(askIds.map(askId => loadOrder(ctx, chainId, askId)));
+/** A listing that failed for another reason than being left out stops the purchase: it is never passed over for a dearer one. */
+async function loadOrders(ctx: Ctx, chainId: SupportedChainId, askIds: string[], maxPricesWei?: bigint[]): Promise<LoadedOrder[]> {
+  const results = await Promise.allSettled(askIds.map((askId, i) => loadOrder(ctx, chainId, askId, maxPricesWei?.[i])));
   const failures = results.flatMap(result => (result.status === 'rejected' ? [result.reason as unknown] : []));
-  const refused = failures.filter((err): err is GondiOrderGuardError => err instanceof GondiOrderGuardError);
-  if (refused.length > 0) throw new RefusedGondiListingsError(refused);
-  if (failures.length > 0) throw failures[0];
+  const leftOut = failures.filter((err): err is GondiOrderGuardError | SkippedListingError => err instanceof GondiOrderGuardError || err instanceof SkippedListingError);
+  if (leftOut.length < failures.length) throw failures.find(err => !(err instanceof GondiOrderGuardError || err instanceof SkippedListingError));
+  if (leftOut.length > 0) throw new LeftOutListingsError(leftOut);
   return results.flatMap(result => (result.status === 'fulfilled' ? [result.value] : []));
 }
 
@@ -175,7 +204,10 @@ async function simulateBuy(ctx: Ctx, chainId: SupportedChainId, loaded: LoadedOr
   if (loaded.length > 1) {
     const [available] = decodeFunctionResult({ abi: FULFILL_AVAILABLE_ADVANCED_ORDERS_ABI, functionName: 'fulfillAvailableAdvancedOrders', data: (result.data ?? '0x') as Hex });
     const missing = loaded.filter((_, i) => available[i] !== true);
-    if (missing.length > 0) throw new GuardError(`No longer available: ${missing.map(entry => entry.askId).join(', ')}. Preview again without them.`);
+    if (missing.length > 0) {
+      const text = `No longer available: ${missing.map(entry => entry.askId).join(', ')}. Preview again without them.`;
+      throw new LeftOutListingsError(missing.map(entry => new SkippedListingError(entry.askId, 'gone', text)), text);
+    }
   }
 }
 
@@ -206,6 +238,7 @@ export async function previewBuy(ctx: Ctx, input: { chainId: number; askIds: str
     assertSafeReceiver(client, chainId, wallet, contracts, 'buyer'),
   ]);
   const checkOf = new Map<string, CollectionCheck>(contracts.map((contract, i) => [contract, checks[i]!]));
+  for (const [contract, check] of checkOf) assertVerifiedOrTrusted(ctx.config, chainId, { address: contract, name: check.name === contract ? null : check.name, verified: check.verified });
   if (balance < nativeWei) throw new GuardError(`Not enough ${NATIVE_SYMBOL[chainId]}: the purchase costs ${native(nativeWei, chainId)}, the wallet has ${native(balance, chainId)}.`);
   let requiredAllowanceWei: bigint | null = null;
   if (funding) {
@@ -289,7 +322,7 @@ export async function executeBuy(ctx: Ctx, plan: BuyPlan, commit: () => void): P
   const { chainId } = plan;
   const wallet = me(ctx);
   if (plan.wallet !== wallet) throw new GuardError('This plan was made for another wallet.');
-  const loaded = await Promise.all(plan.entries.map(entry => loadOrder(ctx, chainId, entry.askId, entry.value)));
+  const loaded = await loadOrders(ctx, chainId, plan.entries.map(entry => entry.askId), plan.entries.map(entry => entry.value));
   loaded.forEach((entry, i) => {
     const planned = plan.entries[i]!;
     if (entry.orderHash !== planned.orderHash || entry.value !== planned.value || entry.currency !== planned.currency || entry.contract !== planned.contract || entry.tokenId !== planned.tokenId || entry.quantity !== planned.quantity || entry.marketplace !== planned.marketplace) {
@@ -327,6 +360,8 @@ export async function executeBuy(ctx: Ctx, plan: BuyPlan, commit: () => void): P
     const sent = await txStep(log, `Buy for ${totalLabel(nativeWei, wrappedWei, chainId)}`, () => sendGuardedTx(ctx.chains, ctx.account, { chainId, to: SEAPORT_ADDRESS, data: encodeBuy(loaded.map(entry => entry.order), wallet), value: nativeWei }, new Set()));
     const filled = filledOrders(sent.logs, new Map(loaded.map(entry => [entry.orderHash, { token: entry.contract, identifier: BigInt(entry.tokenId) }])));
     log.push(`Transaction ${sent.hash} confirmed.`);
+    const short = loaded.filter(entry => (filled.get(entry.orderHash)?.received ?? 0n) < entry.quantity).length;
+    if (short > 0) log.push(`Fewer were bought than the preview showed: ${short} of ${loaded.length} listing${loaded.length === 1 ? '' : 's'} not or not fully filled. Tell the user.`);
     for (const entry of loaded) log.push(`- ${entry.askId}: ${fillLine(entry, filled.get(entry.orderHash), chainId)}`);
     return log.join('\n');
   } catch (err) {

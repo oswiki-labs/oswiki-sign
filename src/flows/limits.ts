@@ -115,7 +115,9 @@ async function collectionNames(ctx: Ctx, input: LimitsInput): Promise<string[]> 
 
 /** Every change, tighter or looser, needs the user's approval in the dialog; without a dialog nothing changes. */
 export async function updateLimits(ctx: Ctx, settings: SettingsStore, approver: Approver, input: LimitsInput, notifiesToolList = false): Promise<{ text: string; modeChanged: boolean }> {
-  const next = nextOverrides(settings.overrides, ctx.config, input);
+  const base = settings.overrides;
+  const inForce = ctx.config;
+  const next = nextOverrides(base, inForce, input);
   let after: Config;
   try {
     after = settings.preview(next);
@@ -123,7 +125,7 @@ export async function updateLimits(ctx: Ctx, settings: SettingsStore, approver: 
     throw new GuardError(`${err instanceof Error ? err.message : 'Invalid value.'} Nothing was changed.`);
   }
   const aiNote = input.confirmMode === 'ai' && approver.available() ? AI_MODE_WITH_DIALOG : '';
-  const diff = settingsDiff(ctx.config, after);
+  const diff = settingsDiff(inForce, after);
   if (diff.length === 0) return { text: ['Nothing to change: these values are already in force.', aiNote].filter(Boolean).join('\n'), modeChanged: false };
   if (!approver.available()) throw new ConfirmError(NO_DIALOG_SETTINGS);
 
@@ -144,7 +146,7 @@ export async function updateLimits(ctx: Ctx, settings: SettingsStore, approver: 
   if (decision !== 'confirmed') throw new ConfirmError('The user did not approve the setting changes in the dialog. Nothing was changed. Do not retry unless the user asks again.');
 
   const before = ctx.config;
-  ctx.config = settings.save(next);
+  ctx.config = settings.save(next, base);
   const modeChanged = before.confirmMode !== ctx.config.confirmMode;
   return {
     text: [

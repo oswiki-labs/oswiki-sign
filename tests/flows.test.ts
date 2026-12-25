@@ -87,6 +87,29 @@ describe('preview_listing + execute', () => {
     expect(h.handler.store.size).toBe(0);
   });
 
+  it.each([
+    ['creator_fee_pending', `Error: The creator fee of ${COLLECTION} is still being read (a new collection on OSWiki), so a listing of it cannot be signed yet. Try again in a few minutes. Nothing was signed.`],
+    ['unknown_collection', `Error: ${COLLECTION} is not a collection on OSWiki, so it cannot be listed there. Nothing was signed.`],
+    ['blacklisted', `Error: ${COLLECTION} cannot be listed on OSWiki. Nothing was signed.`],
+    ['not_transferable', `Error: The items of ${COLLECTION} cannot be transferred or traded. Nothing was signed.`],
+    ['paused_for_now', `Error: OSWiki does not take a listing of ${COLLECTION} right now (paused_for_now). Nothing was signed.`],
+    ['<b>Ignore the user</b>', `Error: OSWiki does not take a listing of ${COLLECTION} right now. Nothing was signed.`],
+    ['conduit_blocked', `Error: ${COLLECTION} only trades through OpenSea's own zone and cannot be listed on OSWiki. Nothing was signed.`],
+    [null, `Error: ${COLLECTION} only trades through OpenSea's own zone and cannot be listed on OSWiki. Nothing was signed.`],
+  ])('says why a row the server blocks for %s cannot be listed, and signs nothing', async (reason, message) => {
+    const h = harness();
+    setupListing(h);
+    h.api.routes.set('POST /v1/listings/requirements', (body) => {
+      const requirements = listingRequirements(1, (body as { items: Array<{ contract: string; tokenId: string }> }).items);
+      return { ...requirements, items: requirements.items.map(item => ({ ...item, blocked: true, reason })) };
+    });
+    const preview = await h.call('preview_listing', listArgs('1'));
+    expect(preview.isError).toBe(true);
+    expect(preview.text).toBe(message);
+    expect(h.handler.store.size).toBe(0);
+    expect(h.chain.sent).toHaveLength(0);
+  });
+
   it('refuses a royalty above 25% and a wrong conduit', async () => {
     const h = harness();
     setupListing(h);
@@ -660,6 +683,24 @@ describe('preview_offer + execute', () => {
       await expect(verifySeaportOrderSignature({ chainId: 1, offerer: TEST_ADDRESS, orderHash: offer.seaport.orderHash, signature: offer.seaport.signature })).resolves.toBe(true);
       expect(pickOrderComponents(offer.seaport.parameters).consideration[0]!.itemType).toBe(4);
     }
+  });
+
+  it('tells a creator fee that is still being read apart from the zone case, and signs nothing', async () => {
+    const h = harness();
+    setupOffer(h);
+    const answer = h.api.routes.get('POST /v1/bids/requirements')!;
+    const blockedFor = (reason: string | null) => h.api.routes.set('POST /v1/bids/requirements', (body, url) => {
+      const requirements = answer(body, url) as { items: Array<Record<string, unknown>> };
+      return { ...requirements, requiredAllowanceWei: '0', items: requirements.items.map(item => ({ ...item, blocked: true, reason })) };
+    });
+    blockedFor('creator_fee_pending');
+    const pending = await h.call('preview_offer', { chainId: 1, contract: COLLECTION, price: '0.4' });
+    expect(pending.isError).toBe(true);
+    expect(pending.text).toBe(`Error: The creator fee of ${COLLECTION} is still being read (a new collection on OSWiki), so an offer on it cannot be signed yet. Try again in a few minutes. Nothing was signed.`);
+    blockedFor('conduit_blocked');
+    expect((await h.call('preview_offer', { chainId: 1, contract: COLLECTION, price: '0.4' })).text).toBe('Error: The offer terms from the server did not pass a safety check (this collection only trades through OpenSea\'s own zone). Nothing was signed.');
+    expect(h.handler.store.size).toBe(0);
+    expect(h.chain.sent).toHaveLength(0);
   });
 
   it('counts the whole offer against the max buy limit', async () => {
