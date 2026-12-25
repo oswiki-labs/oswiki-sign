@@ -11,7 +11,7 @@ import { ApiClient, ApiError, type FetchLike } from './api.js';
 import { SetupError } from './config.js';
 import { APECHAIN_ID, MAINNET_ID, OTHERDEED_CONTRACTS, type SupportedChainId } from './constants.js';
 import { loadWallet } from './secret.js';
-import { clearOverrides, readOverrides, resetOverrides, settingsFile, settingsMacKey, type Overrides } from './settings.js';
+import { clearOverrides, readOverrides, resetOverrides, settingsFile, settingsMacKey, SettingsChangedError, type Overrides } from './settings.js';
 import { compareVersions } from './update-check.js';
 
 export const SERVER_NAME = 'oswiki-sign';
@@ -508,19 +508,32 @@ async function walletStep(deps: SetupDeps, keyFile: string): Promise<WalletResul
   return { address, firstSetup: !existing.exists, stateKey: null };
 }
 
-async function chatOverridesStep(deps: SetupDeps, wallet: WalletResult): Promise<Overrides> {
-  if (!wallet.stateKey) return {};
+/** `reset` clears the chat changes; setup runs it only once the new config is written, so a setup that is cancelled changes nothing. */
+type ChatOverrides = { kept: Overrides; reset: (() => void) | null };
+
+async function chatOverridesStep(deps: SetupDeps, wallet: WalletResult): Promise<ChatOverrides> {
+  const none: ChatOverrides = { kept: {}, reset: null };
+  if (!wallet.stateKey) return none;
   const stateDir = join(deps.home, '.oswiki-sign');
-  if (!existsSync(settingsFile(stateDir))) return {};
+  if (!existsSync(settingsFile(stateDir))) return none;
   const macKey = settingsMacKey(wallet.stateKey);
   const { overrides } = readOverrides(stateDir, macKey);
   const entries = Object.entries(overrides);
-  if (entries.length === 0) return {};
+  if (entries.length === 0) return none;
   deps.io.print(`Changed from the chat (these win over setup): ${entries.map(([key, value]) => `${key}=${value || '(unset)'}`).join(', ')}`);
-  if (await askYesNo(deps.io, 'Keep the chat changes?', true)) return overrides;
-  resetOverrides(stateDir, macKey);
-  deps.io.print('Chat changes cleared.');
-  return {};
+  if (await askYesNo(deps.io, 'Keep the chat changes?', true)) return { kept: overrides, reset: null };
+  return {
+    kept: {},
+    reset: () => {
+      try {
+        resetOverrides(stateDir, macKey, overrides);
+        deps.io.print('Chat changes cleared. An oswiki-sign that is running keeps the settings it runs with until its AI client is restarted.');
+      } catch (err) {
+        if (!(err instanceof SettingsChangedError)) throw err;
+        deps.io.print('The chat changes were changed from an AI client while setup ran, so they were kept. Run setup again to see them.');
+      }
+    },
+  };
 }
 
 type StepLimits = Pick<Limits, 'maxBuyEth' | 'maxBuyApe' | 'dailyMaxSendEth' | 'dailyMaxSendApe' | 'minListFloorPct' | 'maxTradesPerDay' | 'dryRun'>;
@@ -976,7 +989,7 @@ async function flow(deps: SetupDeps, options: { hardening: boolean }): Promise<v
   }
 
   const wallet = await walletStep(deps, keyFile);
-  const kept = await chatOverridesStep(deps, wallet);
+  const { kept, reset: resetChatChanges } = await chatOverridesStep(deps, wallet);
   const limits: Limits = { ...(await limitsStep(deps)), collections: await collectionsStep(deps), confirmOff: await confirmationStep(deps) };
   const entry = serverEntry(deps.version, serverEnv(keyFile, limits));
 
@@ -994,6 +1007,7 @@ async function flow(deps: SetupDeps, options: { hardening: boolean }): Promise<v
   else if (client === 'cursor') configured = await addToJsonConfig(deps, cursorConfigPath(deps.home), entry);
   else if (client === 'claude-desktop') configured = await addToJsonConfig(deps, claudeDesktopConfigPath(deps.platform, deps.home, deps.env), entry);
   else printConfig(io, deps, entry);
+  resetChatChanges?.();
 
   if (client === 'claude-code') await removeShadowingEntries(deps);
   if (client === 'claude-code') hardenClaudeCode(deps, options.hardening);

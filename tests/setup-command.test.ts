@@ -625,8 +625,9 @@ describe('setup: chat changes', () => {
     expect(existsSync(settingsFile(stateDir))).toBe(true);
     const reset = harness(['', 'n', '', '', '', '', '', '', '', '4']);
     expect(await runSetup([], reset.deps)).toBe(0);
-    expect(reset.output()).toContain('Chat changes cleared.');
-    expect(readFileSync(settingsFile(stateDir), 'utf8')).toMatch(/^\{"v":1,"env":\{\},"mac":"[0-9a-f]{64}","rev":2,"mac2":"[0-9a-f]{64}"\}$/);
+    expect(reset.output()).toContain('Chat changes cleared. An oswiki-sign that is running keeps the settings it runs with until its AI client is restarted.');
+    expect(reset.output().indexOf('Chat changes cleared.')).toBeGreaterThan(reset.output().indexOf('5/5 App'));
+    expect(readFileSync(settingsFile(stateDir), 'utf8')).toMatch(/^\{"v":1,"env":\{\},"mac":"[0-9a-f]{64}","rev":2,"epoch":"[0-9a-f]{16}","mac2":"[0-9a-f]{64}"\}$/);
   });
 });
 

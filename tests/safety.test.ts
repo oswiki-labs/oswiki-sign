@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -19,7 +19,7 @@ import { INLINE_KEY_MESSAGE, loadWallet } from '../src/secret.js';
 import { CARD_TRAILER, chargeOf, CONFIRM_MODE_HELP, MODE_CHANGED_DURING_PREVIEW, MODE_CHANGED_REFUSAL, createSignServer, createToolHandler, elicitationConfirmer, NO_HUMAN_CONFIRMER, serverInstructions, toolDefinitions, withSignal, type HumanConfirmer } from '../src/server.js';
 import { AI_MODE_WITH_DIALOG } from '../src/flows/limits.js';
 import { confirmLine } from '../src/flows/status.js';
-import { clearOverrides, resetOverrides, SETTINGS_KEPT_WARNING, SettingsChangedError, settingsMacKey, SettingsOlderError, SettingsStore, writeOverrides } from '../src/settings.js';
+import { clearOverrides, resetOverrides, SETTINGS_KEPT_WARNING, SETTINGS_RESET_WARNING, SettingsChangedError, settingsMacKey, SettingsRestartError, SettingsStore, writeOverrides } from '../src/settings.js';
 import { LOCK_STALE_MS, StateLockError, TradeState, type PendingTx } from '../src/state.js';
 import vectors from './fixtures/seaport-vectors.json' with { type: 'json' };
 import { cancelLogs, COLLECTION, confirmIdOf, ETH, fulfilledLog, harness, MAINNET_FEE_RECIPIENT, makeTransport, newChainState, OTHER_SELLER, TEST_ADDRESS, TEST_KEY, testKeyFile, type Harness } from './helpers.js';
@@ -567,19 +567,57 @@ describe('settings are read again before every preview, execute and update (L597
     expect(back.maxTradesPerDay).toBe(10);
   });
 
-  it('takes the setup values again at the next call once setup reset the chat changes', async () => {
+  it('a reset in setup reaches a running client only at its restart, whatever is written after it', async () => {
     const { first, second, file } = twoClients();
+    const macKey = settingsMacKey(loadWallet({ OSWIKI_WALLET_KEY_FILE: testKeyFile() }).stateKey);
     await first.call('update_limits', { maxBuyEth: '0.5' });
     expect((await second.call('preview_buy', { chainId: 1, askIds: [vectorAskId] })).isError).toBe(true);
-    resetOverrides(first.ctx.config.stateDir, settingsMacKey(loadWallet({ OSWIKI_WALLET_KEY_FILE: testKeyFile() }).stateKey));
-    expect(readFileSync(file, 'utf8')).toContain('"env":{},');
-    expect(readFileSync(file, 'utf8')).toContain('"rev":2,');
-    expect((await second.call('preview_buy', { chainId: 1, askIds: [vectorAskId] })).isError).toBe(false);
-    expect(second.ctx.config.maxBuyWei[1]).toBe(1000n * ETH);
-    expect(second.settings.overrides).toEqual({});
-    expect(second.settings.warning).toBeNull();
-    await first.call('update_limits', { maxTradesPerDay: 10 });
-    expect(readFileSync(file, 'utf8')).toContain('"rev":3,');
+    resetOverrides(first.ctx.config.stateDir, macKey, { OSWIKI_MAX_BUY_ETH: '0.5' });
+    expect(readFileSync(file, 'utf8')).toMatch(/"env":\{\},"mac":"[0-9a-f]{64}","rev":2,"epoch":"[0-9a-f]{16}",/);
+
+    const stillLimited = () => expect(second.ctx.config.maxBuyWei[1]).toBe(ETH / 2n);
+    expect((await second.call('preview_buy', { chainId: 1, askIds: [vectorAskId] })).text).toMatch(/per-trade limit of 0\.5 ETH/);
+    stillLimited();
+    expect(second.settings.overrides).toEqual({ OSWIKI_MAX_BUY_ETH: '0.5' });
+    expect(second.settings.warning).toBe(SETTINGS_RESET_WARNING);
+    expect((await second.call('wallet_status')).text).toContain(SETTINGS_RESET_WARNING);
+
+    const restarted = freshStore(first);
+    expect(restarted.load().maxBuyWei[1]).toBe(1000n * ETH);
+    expect(restarted.save({ OSWIKI_MAX_TRADES_PER_DAY: '10' }, {}).maxTradesPerDay).toBe(10);
+    const after = readFileSync(file, 'utf8');
+    expect(after).toContain('"rev":3,');
+
+    await second.call('wallet_status');
+    stillLimited();
+    expect(second.ctx.config.maxTradesPerDay).toBe(50);
+    const refused = await second.call('update_limits', { maxCancelsPerDay: 5 });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toBe(`Error: ${new SettingsRestartError().message}`);
+    expect(readFileSync(file, 'utf8')).toBe(after);
+  });
+
+  it('two resets never share an epoch, and a reset leaves a file alone that changed since setup showed it', () => {
+    const h = harness();
+    const macKey = settingsMacKey(loadWallet({ OSWIKI_WALLET_KEY_FILE: testKeyFile() }).stateKey);
+    const file = join(h.ctx.config.stateDir, 'settings.json');
+    const epoch = () => /"epoch":"([0-9a-f]*)"/.exec(readFileSync(file, 'utf8'))?.[1];
+    const store = freshStore(h);
+    store.load();
+    store.save({ OSWIKI_MAX_BUY_ETH: '0.5' }, {});
+    expect(epoch()).toBe('');
+
+    expect(() => resetOverrides(h.ctx.config.stateDir, macKey, { OSWIKI_MAX_BUY_ETH: '2' })).toThrow(SettingsChangedError);
+    expect(freshStore(h).load().maxBuyWei[1]).toBe(ETH / 2n);
+
+    resetOverrides(h.ctx.config.stateDir, macKey, { OSWIKI_MAX_BUY_ETH: '0.5' });
+    const one = epoch();
+    rmSync(file);
+    resetOverrides(h.ctx.config.stateDir, macKey, {});
+    expect(readFileSync(file, 'utf8')).toContain('"rev":1,');
+    expect(epoch()).toMatch(/^[0-9a-f]{16}$/);
+    expect(epoch()).not.toBe(one);
+    expect(existsSync(join(h.ctx.config.stateDir, 'settings.lock'))).toBe(false);
   });
 
   it('never writes over a signed file that is older than the settings in force, so a change made in it is not lost unseen', async () => {
@@ -596,7 +634,7 @@ describe('settings are read again before every preview, execute and update (L597
 
     const refused = await second.call('update_limits', { maxCancelsPerDay: 5 });
     expect(refused.isError).toBe(true);
-    expect(refused.text).toBe(`Error: ${new SettingsOlderError().message}`);
+    expect(refused.text).toBe(`Error: ${new SettingsRestartError().message}`);
     expect(readFileSync(file, 'utf8')).toBe(written);
     expect(second.ctx.config.maxBuyWei[1]).toBe(ETH / 2n);
     expect(second.settings.warning).toBe(SETTINGS_KEPT_WARNING);
@@ -620,7 +658,7 @@ describe('settings are read again before every preview, execute and update (L597
     await second.call('wallet_status');
     expect(second.ctx.config.maxBuyWei[1]).toBe(ETH / 2n);
 
-    const beforeTheCount = older.replace(/,"rev":\d+,"mac2":"[0-9a-f]+"/, '');
+    const beforeTheCount = older.replace(/,"rev":\d+,"epoch":"","mac2":"[0-9a-f]+"/, '');
     expect(beforeTheCount).not.toContain('rev');
     for (const putBack of [older, beforeTheCount]) {
       writeFileSync(file, putBack);
@@ -632,7 +670,7 @@ describe('settings are read again before every preview, execute and update (L597
 
     const refused = await second.call('update_limits', { maxTradesPerDay: 10 });
     expect(refused.isError).toBe(true);
-    expect(refused.text).toContain('is older than the settings this oswiki-sign runs with');
+    expect(refused.text).toContain('or is older than the settings this oswiki-sign runs with');
     expect(readFileSync(file, 'utf8')).toBe(beforeTheCount);
     expect(second.ctx.config.maxBuyWei[1]).toBe(ETH / 2n);
   });
@@ -644,7 +682,7 @@ describe('settings are read again before every preview, execute and update (L597
     store.load();
     store.save({ OSWIKI_MAX_BUY_ETH: '0.5' }, {});
     const signed = readFileSync(file, 'utf8');
-    for (const forged of [signed.replace('"rev":1,', '"rev":7,'), signed.replace('"rev":1,', '"rev":0,'), signed.replace(/,"mac2":"[0-9a-f]+"/, ''), signed.replace(/"rev":1,/, '')]) {
+    for (const forged of [signed.replace('"rev":1,', '"rev":7,'), signed.replace('"rev":1,', '"rev":0,'), signed.replace(/,"mac2":"[0-9a-f]+"/, ''), signed.replace(/"rev":1,/, ''), signed.replace('"epoch":""', '"epoch":"00ff"'), signed.replace('"epoch":"",', '')]) {
       writeFileSync(file, forged);
       const read = freshStore(h);
       expect(read.load().maxBuyWei[1]).toBe(1000n * ETH);
