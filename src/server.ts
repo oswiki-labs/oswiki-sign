@@ -223,6 +223,8 @@ function descriptions(mode: ConfirmMode): Record<ToolName, string> {
   };
 }
 
+export const MODE_CHANGED_REFUSAL = 'The confirmation mode was switched to off after this preview. A preview made for the user\'s approval is not run without it. Nothing was signed or sent. Preview again.';
+
 export const NO_DIALOG_REFUSAL = [
   'Refused: this MCP client cannot show oswiki-sign\'s confirmation dialog (MCP elicitation) and its browser approval page is switched off (OSWIKI_BROWSER_APPROVAL=0), and by default oswiki-sign only signs after the user approves the trade. Nothing was signed or sent.',
   'Remove OSWIKI_BROWSER_APPROVAL=0 or use an MCP client that supports elicitation. Only if the user decides to trust the AI\'s confirmation instead, they can set OSWIKI_CONFIRM_MODE=ai (or off) in the env block of oswiki-sign, or run its setup again, and restart the client.',
@@ -438,6 +440,9 @@ export function createToolHandler(ctx: Ctx, scrub: Scrubber, options: { store?: 
     return null;
   };
 
+  /** A preview made while a person was to approve it skipped the checks of autonomous mode, so it never runs once that mode is on. */
+  const previewedIn = new WeakMap<Plan, ConfirmMode>();
+
   /** The card is what the dialog shows; the trailer after it is for the AI only and never reaches the dialog. */
   const withConfirm = async (preview: Promise<CardPreview<Plan>>): Promise<string> => {
     const { text, plan, note = [] } = await preview;
@@ -450,6 +455,7 @@ export function createToolHandler(ctx: Ctx, scrub: Scrubber, options: { store?: 
       ctx.state.check(sell, limits);
       card = addCardText(card, `Today on ${chainLabel(chainId)} after this: ${sellBudgetText(ctx.state.usage(), limits, chainId, sell)}.`);
     }
+    previewedIn.set(plan, ctx.config.confirmMode);
     const confirmId = store.create(plan, card);
     const dry = ctx.config.dryRun ? 'DRY RUN is on (OSWIKI_DRY_RUN=1): execute will only report, nothing is signed or sent.' : '';
     const trailer = plan.kind === 'transfer'
@@ -488,6 +494,7 @@ export function createToolHandler(ctx: Ctx, scrub: Scrubber, options: { store?: 
 
   const execute = async (confirmId: string, confirmer: HumanConfirmer): Promise<string> => {
     const { plan, summary } = store.takeConfirmed(confirmId);
+    if (plan.kind !== 'transfer' && ctx.config.confirmMode === 'off' && previewedIn.get(plan) !== 'off') throw new ConfirmError(MODE_CHANGED_REFUSAL);
     if (ctx.config.dryRun) return `DRY RUN (OSWIKI_DRY_RUN=1): the ${plan.kind} plan was checked and nothing was signed or sent.`;
     const charge = chargeOf(plan);
     const limits = limitsOf(ctx.config);

@@ -518,7 +518,7 @@ async function chatOverridesStep(deps: SetupDeps, wallet: WalletResult): Promise
   deps.io.print(`Changed from the chat (these win over setup): ${entries.map(([key, value]) => `${key}=${value || '(unset)'}`).join(', ')}`);
   if (await askYesNo(deps.io, 'Keep the chat changes?', true)) return overrides;
   clearOverrides(stateDir);
-  deps.io.print('Chat changes cleared.');
+  deps.io.print('Chat changes cleared. An oswiki-sign that is running keeps them until its AI client is restarted.');
   return {};
 }
 

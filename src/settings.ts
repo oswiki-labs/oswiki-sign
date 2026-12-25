@@ -41,16 +41,18 @@ export function settingsFile(stateDir: string): string {
   return join(stateDir, 'settings.json');
 }
 
-function body(overrides: Overrides): string {
+/** With `rev` the text the second MAC covers; without, the text of the first, which versions before the revision count check too. */
+function body(overrides: Overrides, rev?: number): string {
   const sorted = Object.fromEntries(OVERRIDABLE.filter(key => overrides[key] !== undefined).map(key => [key, overrides[key]]));
-  return JSON.stringify({ v: SETTINGS_VERSION, env: sorted });
+  return JSON.stringify(rev === undefined ? { v: SETTINGS_VERSION, env: sorted } : { v: SETTINGS_VERSION, rev, env: sorted });
 }
 
 function mac(key: Uint8Array, text: string): string {
   return createHmac('sha256', key).update(text).digest('hex');
 }
 
-export type ReadResult = { overrides: Overrides; warning: string | null };
+/** `rev` counts the approved changes: 0 for no file and for a file from before the count. */
+export type ReadResult = { overrides: Overrides; warning: string | null; rev: number; missing: boolean };
 
 /** A file whose MAC does not verify (edited by hand, or written for another wallet) is ignored, never trusted. */
 export function readOverrides(stateDir: string, macKey: Uint8Array): ReadResult {
@@ -58,11 +60,11 @@ export function readOverrides(stateDir: string, macKey: Uint8Array): ReadResult 
   try {
     raw = readFileSync(settingsFile(stateDir), 'utf8');
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { overrides: {}, warning: null };
-    return { overrides: {}, warning: 'WARNING: ~/.oswiki-sign/settings.json could not be read, so the limits changed from the chat are ignored; the setup/env values apply.' };
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { overrides: {}, warning: null, rev: 0, missing: true };
+    return { overrides: {}, warning: 'WARNING: ~/.oswiki-sign/settings.json could not be read, so the limits changed from the chat are ignored; the setup/env values apply.', rev: 0, missing: false };
   }
-  const ignored = { overrides: {}, warning: 'WARNING: ~/.oswiki-sign/settings.json failed its integrity check, so the limits changed from the chat are ignored; the setup/env values apply.' };
-  let parsed: { v?: unknown; env?: unknown; mac?: unknown };
+  const ignored: ReadResult = { overrides: {}, warning: 'WARNING: ~/.oswiki-sign/settings.json failed its integrity check, so the limits changed from the chat are ignored; the setup/env values apply.', rev: 0, missing: false };
+  let parsed: { v?: unknown; env?: unknown; mac?: unknown; rev?: unknown; mac2?: unknown };
   try {
     parsed = JSON.parse(raw) as typeof parsed;
   } catch {
@@ -75,22 +77,30 @@ export function readOverrides(stateDir: string, macKey: Uint8Array): ReadResult 
     if (!(OVERRIDABLE as readonly string[]).includes(key) || typeof value !== 'string' || !VALUE_RE.test(value)) return ignored;
     overrides[key as OverridableKey] = value;
   }
-  const expected = Buffer.from(mac(macKey, body(overrides)), 'hex');
-  const given = Buffer.from(parsed.mac, 'hex');
-  if (given.length !== expected.length || !timingSafeEqual(given, expected)) return ignored;
-  return { overrides, warning: null };
+  if (!sameMac(parsed.mac, mac(macKey, body(overrides)))) return ignored;
+  if (parsed.rev === undefined && parsed.mac2 === undefined) return { overrides, warning: null, rev: 0, missing: false };
+  const rev = parsed.rev;
+  if (typeof rev !== 'number' || !Number.isSafeInteger(rev) || rev < 1 || typeof parsed.mac2 !== 'string' || !sameMac(parsed.mac2, mac(macKey, body(overrides, rev)))) return ignored;
+  return { overrides, warning: null, rev, missing: false };
 }
 
-export function writeOverrides(stateDir: string, macKey: Uint8Array, overrides: Overrides): void {
+function sameMac(given: string, expected: string): boolean {
+  const a = Buffer.from(given, 'hex');
+  const b = Buffer.from(expected, 'hex');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/** `rev` is one above the file it replaces; a running signer never goes back to a lower one. */
+export function writeOverrides(stateDir: string, macKey: Uint8Array, overrides: Overrides, rev = 1): void {
   const text = body(overrides);
-  atomicWrite(stateDir, settingsFile(stateDir), `${text.slice(0, -1)},"mac":"${mac(macKey, text)}"}`);
+  atomicWrite(stateDir, settingsFile(stateDir), `${text.slice(0, -1)},"mac":"${mac(macKey, text)}","rev":${rev},"mac2":"${mac(macKey, body(overrides, rev))}"}`);
 }
 
 export function clearOverrides(stateDir: string): void {
   rmSync(settingsFile(stateDir), { force: true });
 }
 
-export const SETTINGS_KEPT_WARNING = 'WARNING: ~/.oswiki-sign/settings.json could not be read or failed its integrity check, so it is ignored and the settings that were in force before it changed stay in force. An approved update_limits change writes it anew.';
+export const SETTINGS_KEPT_WARNING = 'WARNING: ~/.oswiki-sign/settings.json is gone, older than the one this signer last read, could not be read or failed its integrity check, so it is ignored and the settings that were in force before it changed stay in force. An approved update_limits change writes it anew.';
 
 export class SettingsChangedError extends Error {
   constructor() {
@@ -104,6 +114,7 @@ export class SettingsStore {
   private readonly lockFile: string;
   overrides: Overrides = {};
   warning: string | null = null;
+  private rev = 0;
 
   constructor(private readonly baseEnv: NodeJS.ProcessEnv, private readonly stateDir: string, private readonly macKey: Uint8Array) {
     this.lockFile = join(stateDir, 'settings.lock');
@@ -122,6 +133,7 @@ export class SettingsStore {
     try {
       const config = loadConfig({ ...this.baseEnv, ...read.overrides });
       this.overrides = read.overrides;
+      this.rev = read.rev;
       return config;
     } catch {
       this.overrides = {};
@@ -130,19 +142,29 @@ export class SettingsStore {
     }
   }
 
-  /** Reads the file again in a running process. A file that fails its check keeps the settings in force, so it can never loosen a limit. */
+  /**
+   * Reads the file again in a running process. Only a newer approved change replaces the settings in force: a file that fails
+   * its check, an older one put back, or the file taken away while it held changes keeps them, so none of these can loosen a limit.
+   */
   reload(inForce: Config): Config {
     const read = readOverrides(this.stateDir, this.macKey);
     try {
       if (read.warning !== null) throw new Error(read.warning);
+      if (this.wentBack(read)) throw new Error('older settings');
       const config = loadConfig({ ...this.baseEnv, ...read.overrides });
       this.overrides = read.overrides;
+      this.rev = read.rev;
       this.warning = null;
       return config;
     } catch {
       this.warning ??= SETTINGS_KEPT_WARNING;
       return inForce;
     }
+  }
+
+  /** The file is gone although this signer holds changes from it, or holds fewer approved changes than this signer has read. */
+  private wentBack(read: ReadResult): boolean {
+    return read.missing ? this.rev > 0 || Object.keys(this.overrides).length > 0 : read.rev < this.rev;
   }
 
   preview(next: Overrides): Config {
@@ -153,14 +175,16 @@ export class SettingsStore {
     return this.overrides[key] ?? this.baseEnv[key];
   }
 
-  /** `base` is what `next` was built on: a file another client changed since then is never overwritten. */
+  /** `base` is what `next` was built on: a file another client changed since then is never overwritten; one that fails its check or went back is. */
   save(next: Overrides, base: Overrides): Config {
     return withFileLock(this.stateDir, this.lockFile, () => {
       const config = this.preview(next);
       const read = readOverrides(this.stateDir, this.macKey);
-      if (read.warning === null && body(read.overrides) !== body(base)) throw new SettingsChangedError();
-      writeOverrides(this.stateDir, this.macKey, next);
+      if (read.warning === null && !this.wentBack(read) && body(read.overrides) !== body(base)) throw new SettingsChangedError();
+      const rev = Math.max(read.rev, this.rev) + 1;
+      writeOverrides(this.stateDir, this.macKey, next, rev);
       this.overrides = next;
+      this.rev = rev;
       this.warning = null;
       return config;
     });
