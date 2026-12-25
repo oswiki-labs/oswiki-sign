@@ -71,7 +71,7 @@ While oswiki-sign waits for your approval in its dialog or on the browser page, 
 
 `update_limits` changes the per-buy, daily, daily send, daily sell and below-floor caps, the floor guard, trades and cancels per day, dry run, the confirmation mode and the collection allow/block lists (`0x` addresses only). Every change, tighter or looser, is shown to you as old -> new in oswiki-sign's own dialog and applies only after you approve it there, in every confirmation mode. It then takes effect at once, no restart, and every other open AI client reads the settings again before its next preview, execute or change. Clients that cannot show the dialog get the [browser approval page](#browser-approval-page) instead; only with that switched off (`OSWIKI_BROWSER_APPROVAL=0`) do you need to run setup again.
 
-Approved changes are saved in `~/.oswiki-sign/settings.json`, signed with a key derived from your wallet key, and win over the setup/env values. A file that fails that check (edited by hand, or from another wallet) is ignored with a warning: at start the setup/env values apply, and while oswiki-sign runs the settings that were in force stay in force. The file also counts its approved changes: a running oswiki-sign never goes back to an older file or to none, so deleting the file or putting an old copy back loosens nothing until the AI client restarts, and it writes no change over such a file. Re-running setup shows the chat changes and offers to reset them, once the new config is written; an oswiki-sign that is running keeps the settings it runs with until its AI client is restarted, since the setup values it started with can be looser than both. A trade previewed while you were to approve it is not run once the mode is `off`: it has to be previewed again.
+Approved changes are saved in `~/.oswiki-sign/settings.json`, signed with a key derived from your wallet key, and win over the setup/env values. A file that fails that check (edited by hand, or from another wallet) is ignored with a warning: at start the setup/env values apply, and while oswiki-sign runs the settings that were in force stay in force. The file also counts its approved changes: a running oswiki-sign never goes back to an older file or to none, so deleting the file or putting an old copy back loosens nothing until the AI client restarts, and it writes no change over such a file. Re-running setup shows the chat changes and offers to reset them, once the new config is in your AI client; an oswiki-sign that is running then trades and sends nothing until its AI client is restarted (it still shows the wallet and cancels orders), since neither the settings it runs with nor the ones on file can be taken as the stricter. A trade previewed while you were to approve it is not run once the mode is `off`: it has to be previewed again.
 
 `preview_cancel` takes `askIds` (your OSWiki listings, including their linked OpenSea listings), `bidIds` (your offers, including their linked OpenSea offers) and `orders`: the order components of signed orders the OSWiki API rejected, exactly as an `execute` result printed them, so they can still be cancelled on-chain. If the data of a live OpenSea copy cannot be verified, the card says that this copy is not cancelled and has to be cancelled on OpenSea.
 
@@ -124,7 +124,7 @@ When the collection has on-chain ERC-2981 royalty info, the royalty in a preview
 
 ## Manual setup
 
-[Quick setup](#quick-setup) does all of this for you. oswiki-sign is published on npm as [`@oswikixyz/sign`](https://www.npmjs.com/package/@oswikixyz/sign). It needs Node.js 20 or newer. Always pin the exact version (`@oswikixyz/sign@0.2.10`), never `latest` or a range, and update only on purpose.
+[Quick setup](#quick-setup) does all of this for you. oswiki-sign is published on npm as [`@oswikixyz/sign`](https://www.npmjs.com/package/@oswikixyz/sign). It needs Node.js 20 or newer. Always pin the exact version (`@oswikixyz/sign@0.2.11`), never `latest` or a range, and update only on purpose.
 
 ### 1. Store the key in a file
 
@@ -159,7 +159,7 @@ Claude Desktop (`claude_desktop_config.json`) and Cursor (`~/.cursor/mcp.json`):
   "mcpServers": {
     "oswiki-sign": {
       "command": "npx",
-      "args": ["-y", "@oswikixyz/sign@0.2.10"],
+      "args": ["-y", "@oswikixyz/sign@0.2.11"],
       "env": {
         "OSWIKI_WALLET_KEY_FILE": "/Users/you/.oswiki-sign/key",
         "OSWIKI_DRY_RUN": "1",
@@ -171,7 +171,7 @@ Claude Desktop (`claude_desktop_config.json`) and Cursor (`~/.cursor/mcp.json`):
 }
 ```
 
-If your client on Windows cannot start `npx`, use `"command": "cmd"` with `"args": ["/c", "npx", "-y", "@oswikixyz/sign@0.2.10"]`.
+If your client on Windows cannot start `npx`, use `"command": "cmd"` with `"args": ["/c", "npx", "-y", "@oswikixyz/sign@0.2.11"]`.
 
 Claude Code (user scope, so it is stored in `~/.claude.json` and not in a project):
 
@@ -181,15 +181,15 @@ claude mcp add --scope user oswiki-sign \
   -e OSWIKI_DRY_RUN=1 \
   -e OSWIKI_MAX_BUY_ETH=0.5 \
   -e OSWIKI_MAX_BUY_APE=500 \
-  -- npx -y @oswikixyz/sign@0.2.10
+  -- npx -y @oswikixyz/sign@0.2.11
 ```
 
-On native Windows, Claude Code needs `cmd /c` to start `npx`: end the command with `-- cmd /c npx -y @oswikixyz/sign@0.2.10`.
+On native Windows, Claude Code needs `cmd /c` to start `npx`: end the command with `-- cmd /c npx -y @oswikixyz/sign@0.2.11`.
 
 Check the setup from a terminal with the same environment variables set:
 
 ```sh
-npx -y @oswikixyz/sign@0.2.10 status
+npx -y @oswikixyz/sign@0.2.11 status
 ```
 
 When the dry-run previews look right, remove `OSWIKI_DRY_RUN` (or set it to `0`) and restart the client.

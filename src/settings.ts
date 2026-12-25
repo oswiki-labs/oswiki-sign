@@ -121,7 +121,10 @@ export function resetOverrides(stateDir: string, macKey: Uint8Array, shown: Over
   });
 }
 
-export const SETTINGS_RESET_WARNING = 'WARNING: setup reset the settings changed from the chat. This oswiki-sign keeps the settings it runs with, and takes no change made from the chat since, until the AI client is restarted.';
+export const SETTINGS_RESET_WARNING = 'WARNING: setup reset the settings changed from the chat. Until the AI client is restarted this oswiki-sign trades and sends nothing: it only shows the wallet and its orders, and cancels them.';
+
+/** Why a trade is refused after a reset: the settings this process runs with are no longer the ones on file, and it cannot tell which of the two is stricter. */
+export const SETTINGS_RESET_REFUSAL = 'Setup reset the settings changed from the chat while this oswiki-sign was running, so it trades and sends nothing until the AI client is restarted. Cancelling still works. Nothing was signed or sent. Tell the user to restart this AI client.';
 
 export const SETTINGS_KEPT_WARNING = 'WARNING: ~/.oswiki-sign/settings.json is gone, older than the one this signer last read, could not be read or failed its integrity check, so it is ignored and the settings that were in force before it changed stay in force. An approved update_limits change writes it anew.';
 
@@ -144,6 +147,8 @@ export class SettingsStore {
   private readonly lockFile: string;
   overrides: Overrides = {};
   warning: string | null = null;
+  /** Set by a reset in setup, for the rest of this process. */
+  restartRequired = false;
   private rev = 0;
   private epoch = '';
 
@@ -176,12 +181,13 @@ export class SettingsStore {
 
   /**
    * Reads the file again in a running process. Only a newer approved change replaces the settings in force: a file that fails
-   * its check, an older one put back, the file taken away while it held changes, or a reset by setup keeps them, so none of
-   * these can loosen a limit.
+   * its check, an older one put back or the file taken away while it held changes keeps them, so none of these can loosen a limit.
+   * After a reset by setup neither the settings in force nor the ones on file can be taken as the stricter, so `restartRequired` is set.
    */
   reload(inForce: Config): Config {
     const read = readOverrides(this.stateDir, this.macKey);
-    if (this.wasReset(read)) {
+    if (this.restartRequired || this.wasReset(read)) {
+      this.restartRequired = true;
       this.warning = SETTINGS_RESET_WARNING;
       return inForce;
     }

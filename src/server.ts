@@ -11,7 +11,7 @@ import { ConfirmError, ConfirmStore } from './confirm.js';
 import { executeAcceptOffer, type AcceptPlan } from './flows/accept.js';
 import { executeBuy, LeftOutListingsError, type BuyPlan } from './flows/buy.js';
 import { cancelCount, executeCancel, type CancelPlan } from './flows/cancel.js';
-import { RejectedOrderError, type Ctx } from './flows/common.js';
+import { GuardError, RejectedOrderError, type Ctx } from './flows/common.js';
 import { executeListing, type ListingPlan } from './flows/listing.js';
 import { executeOffer, type OfferPlan } from './flows/offer.js';
 import { NO_DIALOG_SETTINGS, updateLimits, type LimitsInput } from './flows/limits.js';
@@ -24,7 +24,7 @@ import { CONFIRM_FOOTER, CONFIRM_OFF_FOOTER, CONFIRM_OFF_RULE, DIALOG_FOOTER } f
 import { addCardText, addCardWarning, chainLabel, type CardPreview } from './format-card.js';
 import type { Scrubber } from './secret.js';
 import { isClaudeCode } from './setup.js';
-import type { SettingsStore } from './settings.js';
+import { SETTINGS_RESET_REFUSAL, type SettingsStore } from './settings.js';
 import { sellBudgetText, type Charge, type Limits } from './state.js';
 import { VERSION } from './version.js';
 
@@ -192,6 +192,9 @@ const SCHEMAS = {
 } as const;
 
 type ToolName = keyof typeof SCHEMAS;
+
+/** What a signer still answers after setup reset its settings under it: reads, cancels, and `update_limits`, which says why it cannot save. `execute` runs a cancel plan only. */
+const AFTER_RESET: ReadonlySet<ToolName> = new Set(['wallet_status', 'my_listings', 'my_offers', 'preview_cancel', 'execute', 'update_limits']);
 
 const OFF_STEP = 'Confirmation is off: execute when the user asked for this trade or a standing instruction covers it.';
 
@@ -503,6 +506,7 @@ export function createToolHandler(ctx: Ctx, scrub: Scrubber, options: { store?: 
 
   const execute = async (confirmId: string, confirmer: HumanConfirmer): Promise<string> => {
     const { plan, summary } = store.takeConfirmed(confirmId);
+    if (settings?.restartRequired === true && plan.kind !== 'cancel') throw new GuardError(SETTINGS_RESET_REFUSAL);
     if (ctx.config.dryRun) return `DRY RUN (OSWIKI_DRY_RUN=1): the ${plan.kind} plan was checked and nothing was signed or sent.`;
     const charge = chargeOf(plan);
     const limits = limitsOf(ctx.config);
@@ -537,6 +541,7 @@ export function createToolHandler(ctx: Ctx, scrub: Scrubber, options: { store?: 
 
   const run = async (name: ToolName, args: never, confirmer: HumanConfirmer): Promise<string> => {
     refresh();
+    if (settings?.restartRequired === true && !AFTER_RESET.has(name)) throw new GuardError(SETTINGS_RESET_REFUSAL);
     switch (name) {
       case 'wallet_status': return walletStatus(ctx, { dialog: handler.confirmer.available(), overrides: settings?.overrides, settingsWarning: settings?.warning, claudeCode: isClaudeCode(handler.clientName?.()), home: options.home });
       case 'my_listings': return myListings(ctx, args);

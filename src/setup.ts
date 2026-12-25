@@ -527,7 +527,7 @@ async function chatOverridesStep(deps: SetupDeps, wallet: WalletResult): Promise
     reset: () => {
       try {
         resetOverrides(stateDir, macKey, overrides);
-        deps.io.print('Chat changes cleared. An oswiki-sign that is running keeps the settings it runs with until its AI client is restarted.');
+        deps.io.print('Chat changes cleared. An oswiki-sign that is running trades nothing until its AI client is restarted.');
       } catch (err) {
         if (!(err instanceof SettingsChangedError)) throw err;
         deps.io.print('The chat changes were changed from an AI client while setup ran, so they were kept. Run setup again to see them.');
@@ -1007,7 +1007,11 @@ async function flow(deps: SetupDeps, options: { hardening: boolean }): Promise<v
   else if (client === 'cursor') configured = await addToJsonConfig(deps, cursorConfigPath(deps.home), entry);
   else if (client === 'claude-desktop') configured = await addToJsonConfig(deps, claudeDesktopConfigPath(deps.platform, deps.home, deps.env), entry);
   else printConfig(io, deps, entry);
-  resetChatChanges?.();
+  if (resetChatChanges) {
+    const inPlace = configured || (client === 'print' && await askYesNo(io, 'Is this config in your AI client now? Then the chat changes are cleared.', false));
+    if (inPlace) resetChatChanges();
+    else io.print('The new config is not in place, so the chat changes were kept and still win. Run setup again to clear them.');
+  }
 
   if (client === 'claude-code') await removeShadowingEntries(deps);
   if (client === 'claude-code') hardenClaudeCode(deps, options.hardening);

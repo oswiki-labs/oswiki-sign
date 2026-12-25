@@ -19,7 +19,7 @@ import { INLINE_KEY_MESSAGE, loadWallet } from '../src/secret.js';
 import { CARD_TRAILER, chargeOf, CONFIRM_MODE_HELP, MODE_CHANGED_DURING_PREVIEW, MODE_CHANGED_REFUSAL, createSignServer, createToolHandler, elicitationConfirmer, NO_HUMAN_CONFIRMER, serverInstructions, toolDefinitions, withSignal, type HumanConfirmer } from '../src/server.js';
 import { AI_MODE_WITH_DIALOG } from '../src/flows/limits.js';
 import { confirmLine } from '../src/flows/status.js';
-import { clearOverrides, resetOverrides, SETTINGS_KEPT_WARNING, SETTINGS_RESET_WARNING, SettingsChangedError, settingsMacKey, SettingsRestartError, SettingsStore, writeOverrides } from '../src/settings.js';
+import { clearOverrides, resetOverrides, SETTINGS_KEPT_WARNING, SETTINGS_RESET_REFUSAL, SETTINGS_RESET_WARNING, SettingsChangedError, settingsMacKey, SettingsRestartError, SettingsStore, writeOverrides } from '../src/settings.js';
 import { LOCK_STALE_MS, StateLockError, TradeState, type PendingTx } from '../src/state.js';
 import vectors from './fixtures/seaport-vectors.json' with { type: 'json' };
 import { cancelLogs, COLLECTION, confirmIdOf, ETH, fulfilledLog, harness, MAINNET_FEE_RECIPIENT, makeTransport, newChainState, OTHER_SELLER, TEST_ADDRESS, TEST_KEY, testKeyFile, type Harness } from './helpers.js';
@@ -567,16 +567,26 @@ describe('settings are read again before every preview, execute and update (L597
     expect(back.maxTradesPerDay).toBe(10);
   });
 
-  it('a reset in setup reaches a running client only at its restart, whatever is written after it', async () => {
+  it('after a reset in setup a running client trades nothing until its restart, and takes no settings written since', async () => {
     const { first, second, file } = twoClients();
     const macKey = settingsMacKey(loadWallet({ OSWIKI_WALLET_KEY_FILE: testKeyFile() }).stateKey);
+    const early = await second.call('preview_buy', { chainId: 1, askIds: [vectorAskId] });
+    expect(early.isError, early.text).toBe(false);
     await first.call('update_limits', { maxBuyEth: '0.5' });
     expect((await second.call('preview_buy', { chainId: 1, askIds: [vectorAskId] })).isError).toBe(true);
     resetOverrides(first.ctx.config.stateDir, macKey, { OSWIKI_MAX_BUY_ETH: '0.5' });
     expect(readFileSync(file, 'utf8')).toMatch(/"env":\{\},"mac":"[0-9a-f]{64}","rev":2,"epoch":"[0-9a-f]{16}",/);
 
     const stillLimited = () => expect(second.ctx.config.maxBuyWei[1]).toBe(ETH / 2n);
-    expect((await second.call('preview_buy', { chainId: 1, askIds: [vectorAskId] })).text).toMatch(/per-trade limit of 0\.5 ETH/);
+    const refusedTrade = await second.call('preview_buy', { chainId: 1, askIds: [vectorAskId] });
+    expect(refusedTrade.isError).toBe(true);
+    expect(refusedTrade.text).toBe(`Error: ${SETTINGS_RESET_REFUSAL}`);
+    expect(second.settings.restartRequired).toBe(true);
+    expect((await second.call('execute', { confirmId: confirmIdOf(early.text) })).text).toBe(`Error: ${SETTINGS_RESET_REFUSAL}`);
+    expect((await second.call('preview_listing', { chainId: 1, items: [{ contract: COLLECTION, tokenId: '7', price: '1' }] })).text).toBe(`Error: ${SETTINGS_RESET_REFUSAL}`);
+    expect((await second.call('preview_offer', { chainId: 1, contract: COLLECTION, price: '0.4' })).text).toBe(`Error: ${SETTINGS_RESET_REFUSAL}`);
+    expect((await second.call('my_listings', { chainId: 1 })).text).not.toContain(SETTINGS_RESET_REFUSAL);
+    expect((await second.call('preview_cancel', { chainId: 1, askIds: [vectorAskId] })).text).not.toContain(SETTINGS_RESET_REFUSAL);
     stillLimited();
     expect(second.settings.overrides).toEqual({ OSWIKI_MAX_BUY_ETH: '0.5' });
     expect(second.settings.warning).toBe(SETTINGS_RESET_WARNING);

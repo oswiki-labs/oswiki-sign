@@ -623,9 +623,15 @@ describe('setup: chat changes', () => {
     expect(keep.output()).toContain('Changed from the chat (these win over setup): OSWIKI_MAX_BUY_ETH=2');
     expect(keep.output()).toContain('Chat changes kept, they win: OSWIKI_MAX_BUY_ETH');
     expect(existsSync(settingsFile(stateDir))).toBe(true);
-    const reset = harness(['', 'n', '', '', '', '', '', '', '', '4']);
+    const notPlaced = harness(['', 'n', '', '', '', '', '', '', '', '4', '']);
+    const before = readFileSync(settingsFile(stateDir), 'utf8');
+    expect(await runSetup([], notPlaced.deps)).toBe(0);
+    expect(notPlaced.output()).toContain('The new config is not in place, so the chat changes were kept and still win. Run setup again to clear them.');
+    expect(notPlaced.output()).not.toContain('Chat changes cleared.');
+    expect(readFileSync(settingsFile(stateDir), 'utf8')).toBe(before);
+    const reset = harness(['', 'n', '', '', '', '', '', '', '', '4', 'y']);
     expect(await runSetup([], reset.deps)).toBe(0);
-    expect(reset.output()).toContain('Chat changes cleared. An oswiki-sign that is running keeps the settings it runs with until its AI client is restarted.');
+    expect(reset.output()).toContain('Chat changes cleared. An oswiki-sign that is running trades nothing until its AI client is restarted.');
     expect(reset.output().indexOf('Chat changes cleared.')).toBeGreaterThan(reset.output().indexOf('5/5 App'));
     expect(readFileSync(settingsFile(stateDir), 'utf8')).toMatch(/^\{"v":1,"env":\{\},"mac":"[0-9a-f]{64}","rev":2,"epoch":"[0-9a-f]{16}","mac2":"[0-9a-f]{64}"\}$/);
   });
