@@ -164,7 +164,7 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
   ]);
   const erc1155 = new Map(contracts.map((contract, i) => [contract, standards[i]!]));
   const refsBy = new Map<string, CollectionReferences>(contracts.map((contract, i) => [contract, references[i]!]));
-  for (const [contract, { info }] of refsBy) assertVerifiedOrTrusted(ctx.config, chainId, { address: contract, name: info?.name, verified: info?.verified, unanswered: ctx.api.profileUnanswered(chainId, contract) });
+  for (const [contract, { info }] of refsBy) assertVerifiedOrTrusted(ctx.config, chainId, { address: contract, name: info?.name, verified: info?.verified, verifiedBeforeOutage: ctx.api.verifiedBeforeOutage(chainId, contract) });
 
   const items = parsed.map(item => {
     const isErc1155 = erc1155.get(item.contract)!;

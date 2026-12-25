@@ -5,6 +5,8 @@ import { describe, expect, it } from 'vitest';
 
 import { OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, WRAPPED_NATIVE } from '../src/constants.js';
 import { floorPctPrice, resolveCollection } from '../src/flows/resolve.js';
+import { VERIFIED_MEMORY_MS } from '../src/api.js';
+import { assertVerifiedOrTrusted } from '../src/flows/collection-check.js';
 import { buildListingOrder, buildOfferOrder, serializeOrderComponents } from '../src/seaport/order.js';
 import { hashOrderComponents } from '../src/seaport/sign.js';
 import { CARD_TRAILER, createSignServer, type HumanConfirmer } from '../src/server.js';
@@ -363,32 +365,54 @@ describe('confirmation off trades only verified or trusted collections, whicheve
     expect(item.isError, item.text).toBe(false);
   });
 
-  it('holds no trade back for a profile the API did not answer for, and still refuses when the API answers that it knows no such collection', async () => {
+  it('trades a collection it read as verified through an outage of its profile, and no other', async () => {
     const down = () => new Response(JSON.stringify({ success: false, message: 'Server Error' }), { status: 503 });
+    const route = `GET /v1/collections/${COLLECTION}`;
+    const unknown = /^Error: 0x790b…8371 is not verified\..*verified status unknown/;
     const h = offMode();
     setupOffer(h);
-    h.api.routes.set(`GET /v1/collections/${COLLECTION}`, down);
+    h.api.routes.set(route, down);
+    expect((await h.call('preview_offer', offerArgs)).text).toMatch(unknown);
+    expect(h.ctx.api.verifiedBeforeOutage(1, COLLECTION)).toBe(false);
+
+    routeCollection(h);
+    expect((await h.call('preview_offer', offerArgs)).isError).toBe(false);
+    expect(h.ctx.api.verifiedBeforeOutage(1, COLLECTION)).toBe(false);
+    h.api.routes.set(route, down);
     const offer = await h.call('preview_offer', offerArgs);
     expect(offer.isError, offer.text).toBe(false);
     expect(offer.text).toMatch(/\n {2}profile unavailable · floor none\n/);
     expect(flat(offer.text)).toContain('⚠ The collection profile could not be loaded, so its name, verified status and floor are unchecked.');
-    expect(h.ctx.api.profileUnanswered(1, COLLECTION)).toBe(true);
+    expect(h.ctx.api.verifiedBeforeOutage(1, COLLECTION)).toBe(true);
+    expect(h.ctx.api.verifiedBeforeOutage(1, COLLECTION, Date.now() + VERIFIED_MEMORY_MS)).toBe(false);
+    expect(h.ctx.api.verifiedBeforeOutage(33139, COLLECTION)).toBe(false);
     await expect(resolveCollection(h.ctx, 1, COLLECTION)).resolves.toMatchObject({ address: COLLECTION, verified: null });
 
-    h.api.routes.set(`GET /v1/collections/${COLLECTION}`, () => new Response(JSON.stringify({ success: false, message: 'Too Many Attempts.' }), { status: 429 }));
-    expect((await h.call('preview_offer', offerArgs)).text).toMatch(/^Error: 0x790b…8371 is not verified\./);
-    expect(h.ctx.api.profileUnanswered(1, COLLECTION)).toBe(false);
-
-    h.api.routes.set(`GET /v1/collections/${COLLECTION}`, down);
+    h.api.routes.set(route, () => new Response(JSON.stringify({ success: false, message: 'Too Many Attempts.' }), { status: 429 }));
+    expect((await h.call('preview_offer', offerArgs)).text).toMatch(unknown);
+    h.api.routes.delete(route);
+    expect((await h.call('preview_offer', offerArgs)).text).toMatch(unknown);
+    h.api.routes.set(route, down);
     expect((await h.call('preview_offer', offerArgs)).isError).toBe(false);
-    h.api.routes.delete(`GET /v1/collections/${COLLECTION}`);
-    expect((await h.call('preview_offer', offerArgs)).text).toMatch(/^Error: 0x790b…8371 is not verified\./);
+
     routeCollection(h, { verified: false });
     expect((await h.call('preview_offer', offerArgs)).text).toMatch(refused);
+    h.api.routes.set(route, down);
+    expect((await h.call('preview_offer', offerArgs)).text).toMatch(unknown);
+
+    const off = { confirmMode: 'off' } as Parameters<typeof assertVerifiedOrTrusted>[0];
+    expect(() => assertVerifiedOrTrusted(off, 1, { address: COLLECTION, verified: false, verifiedBeforeOutage: true })).toThrow(/is not verified/);
+    expect(() => assertVerifiedOrTrusted(off, 1, { address: COLLECTION, verified: null, verifiedBeforeOutage: true })).not.toThrow();
+    expect(() => assertVerifiedOrTrusted(off, 1, { address: COLLECTION, verifiedBeforeOutage: true })).not.toThrow();
+    expect(() => assertVerifiedOrTrusted(off, 1, { address: COLLECTION, verified: null })).toThrow(/verified status unknown/);
 
     const buyer = offMode();
     setupBuy(buyer, []);
-    buyer.api.routes.set(`GET /v1/collections/${COLLECTION}`, down);
+    buyer.api.routes.set(route, down);
+    expect((await buyer.call('preview_buy', buyArgs)).text).toMatch(/is not verified/);
+    routeCollection(buyer);
+    expect((await buyer.call('preview_buy', buyArgs)).text).not.toMatch(/is not verified/);
+    buyer.api.routes.set(route, down);
     const buy = await buyer.call('preview_buy', buyArgs);
     expect(buy.text).not.toMatch(/is not verified/);
     expect(flat(buy.text)).toContain('collection profile could not be loaded');

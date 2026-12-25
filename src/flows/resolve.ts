@@ -54,7 +54,7 @@ function candidateText(row: CollectionMatch): string {
  */
 export async function resolveCollection(ctx: Ctx, chainId: SupportedChainId, reference: string): Promise<ResolvedCollection> {
   const resolved = await resolveAny(ctx, chainId, reference);
-  assertVerifiedOrTrusted(ctx.config, chainId, { ...resolved, unanswered: ctx.api.profileUnanswered(chainId, resolved.address) });
+  assertVerifiedOrTrusted(ctx.config, chainId, { ...resolved, verifiedBeforeOutage: ctx.api.verifiedBeforeOutage(chainId, resolved.address) });
   return resolved;
 }
 

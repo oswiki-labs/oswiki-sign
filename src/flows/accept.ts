@@ -98,7 +98,7 @@ export async function previewAcceptOffer(ctx: Ctx, input: { chainId: number; bid
     fetchFloor(ctx, chainId, guarded.contract),
     assertSafeForWeth(client, chainId, me(ctx), 'sale'),
   ]);
-  assertVerifiedOrTrusted(ctx.config, chainId, { address: guarded.contract, name: info?.name, verified: info?.verified, unanswered: ctx.api.profileUnanswered(chainId, guarded.contract) });
+  assertVerifiedOrTrusted(ctx.config, chainId, { address: guarded.contract, name: info?.name, verified: info?.verified, verifiedBeforeOutage: ctx.api.verifiedBeforeOutage(chainId, guarded.contract) });
   if (probe === 'blocked' && !throughSignedZone(guarded)) throw new GuardError('This collection blocks transfers through the OpenSea conduit, so the offer cannot be accepted here.');
   const floorNote = applyMinFloor(floor, guarded.amounts.sellerNetWei, ctx.config.minListFloorPct, chainId, 'Your payout from this offer', input.allowNoFloor === true);
   const royalty = await checkAcceptRoyalty(ctx, chainId, { contract: guarded.contract, consideration: guarded.bidOrder.consideration, offerWei: guarded.amounts.offerWei }, input.tokenId);

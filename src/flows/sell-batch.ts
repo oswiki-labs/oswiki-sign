@@ -141,7 +141,7 @@ export async function previewSellBatch(ctx: Ctx, input: { chainId: number; contr
     fetchFloor(ctx, chainId, contract),
     assertSafeForWeth(client, chainId, wallet, 'sale'),
   ]);
-  assertVerifiedOrTrusted(ctx.config, chainId, { address: contract, name: info?.name, verified: info?.verified, unanswered: ctx.api.profileUnanswered(chainId, contract) });
+  assertVerifiedOrTrusted(ctx.config, chainId, { address: contract, name: info?.name, verified: info?.verified, verifiedBeforeOutage: ctx.api.verifiedBeforeOutage(chainId, contract) });
   if (probe === 'blocked' && !allSignedZone(guarded)) throw new GuardError('This collection blocks transfers through the OpenSea conduit, so its NFTs cannot be sold into offers here.');
 
   const floorNotes = new Set<string>();

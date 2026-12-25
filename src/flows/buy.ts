@@ -238,7 +238,7 @@ export async function previewBuy(ctx: Ctx, input: { chainId: number; askIds: str
     assertSafeReceiver(client, chainId, wallet, contracts, 'buyer'),
   ]);
   const checkOf = new Map<string, CollectionCheck>(contracts.map((contract, i) => [contract, checks[i]!]));
-  for (const [contract, check] of checkOf) assertVerifiedOrTrusted(ctx.config, chainId, { address: contract, name: check.name === contract ? null : check.name, verified: check.verified, unanswered: ctx.api.profileUnanswered(chainId, contract) });
+  for (const [contract, check] of checkOf) assertVerifiedOrTrusted(ctx.config, chainId, { address: contract, name: check.name === contract ? null : check.name, verified: check.verified, verifiedBeforeOutage: ctx.api.verifiedBeforeOutage(chainId, contract) });
   if (balance < nativeWei) throw new GuardError(`Not enough ${NATIVE_SYMBOL[chainId]}: the purchase costs ${native(nativeWei, chainId)}, the wallet has ${native(balance, chainId)}.`);
   let requiredAllowanceWei: bigint | null = null;
   if (funding) {

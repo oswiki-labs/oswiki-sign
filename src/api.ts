@@ -157,6 +157,9 @@ export interface EnsLookup {
   reverseName: string | null;
 }
 
+/** How long a contract read as verified keeps that standing through an API outage. */
+export const VERIFIED_MEMORY_MS = 24 * 60 * 60 * 1000;
+
 export interface VerifiedCollection {
   address: string;
   name: string;
@@ -395,10 +398,16 @@ export class ApiClient {
   }
 
   private readonly unanswered = new Set<string>();
+  private readonly seenVerified = new Map<string, number>();
 
-  /** Whether the last read of this collection's profile got no answer: the API was not reached or failed with a server error. A 404 or a rate limit is an answer. */
-  profileUnanswered(chainId: number, address: string): boolean {
-    return this.unanswered.has(`${chainId}:${address.toLowerCase()}`);
+  /**
+   * True only while the API gives no answer for this collection's profile (not reached, or a server error; a 404 or a rate limit is an answer)
+   * and this process read the same contract as verified within VERIFIED_MEMORY_MS. A contract never read as verified gets no pass from a failing read.
+   */
+  verifiedBeforeOutage(chainId: number, address: string, now: number = Date.now()): boolean {
+    const key = `${chainId}:${address.toLowerCase()}`;
+    const seen = this.seenVerified.get(key);
+    return this.unanswered.has(key) && seen !== undefined && now - seen < VERIFIED_MEMORY_MS;
   }
 
   private async profile(chainId: number, reference: string): Promise<unknown> {
@@ -414,8 +423,16 @@ export class ApiClient {
     }
   }
 
+  private remember(chainId: number, info: CollectionInfo): CollectionInfo {
+    if (info.address === '') return info;
+    const key = `${chainId}:${info.address.toLowerCase()}`;
+    if (info.verified === true) this.seenVerified.set(key, Date.now());
+    else this.seenVerified.delete(key);
+    return info;
+  }
+
   async collection(chainId: number, address: string): Promise<CollectionInfo> {
-    return collectionInfo(asRecord(await this.profile(chainId, address.toLowerCase())) ?? {}, address.toLowerCase());
+    return this.remember(chainId, collectionInfo(asRecord(await this.profile(chainId, address.toLowerCase())) ?? {}, address.toLowerCase()));
   }
 
   /** By slug or 0x address on this chain; null when the API knows no such collection. */
@@ -427,7 +444,7 @@ export class ApiClient {
       if (err instanceof ApiError && err.status === 404) return null;
       throw err;
     }
-    const info = collectionInfo(asRecord(raw) ?? {}, '');
+    const info = this.remember(chainId, collectionInfo(asRecord(raw) ?? {}, ''));
     return info.address === '' ? null : info;
   }
 
