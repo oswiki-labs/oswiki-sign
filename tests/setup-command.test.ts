@@ -626,7 +626,7 @@ describe('setup: chat changes', () => {
     const reset = harness(['', 'n', '', '', '', '', '', '', '', '4']);
     expect(await runSetup([], reset.deps)).toBe(0);
     expect(reset.output()).toContain('Chat changes cleared.');
-    expect(existsSync(settingsFile(stateDir))).toBe(false);
+    expect(readFileSync(settingsFile(stateDir), 'utf8')).toMatch(/^\{"v":1,"env":\{\},"mac":"[0-9a-f]{64}","rev":2,"mac2":"[0-9a-f]{64}"\}$/);
   });
 });
 

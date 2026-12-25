@@ -16,10 +16,10 @@ import { OPENSEA_CONDUIT_ADDRESS, SEAPORT_ADDRESS, WRAPPED_NATIVE } from '../src
 import { hashOrderComponents } from '../src/seaport/sign.js';
 import { buildListingOrder, serializeOrderComponents } from '../src/seaport/order.js';
 import { INLINE_KEY_MESSAGE, loadWallet } from '../src/secret.js';
-import { CARD_TRAILER, chargeOf, CONFIRM_MODE_HELP, MODE_CHANGED_REFUSAL, createSignServer, createToolHandler, elicitationConfirmer, NO_HUMAN_CONFIRMER, serverInstructions, toolDefinitions, withSignal, type HumanConfirmer } from '../src/server.js';
+import { CARD_TRAILER, chargeOf, CONFIRM_MODE_HELP, MODE_CHANGED_DURING_PREVIEW, MODE_CHANGED_REFUSAL, createSignServer, createToolHandler, elicitationConfirmer, NO_HUMAN_CONFIRMER, serverInstructions, toolDefinitions, withSignal, type HumanConfirmer } from '../src/server.js';
 import { AI_MODE_WITH_DIALOG } from '../src/flows/limits.js';
 import { confirmLine } from '../src/flows/status.js';
-import { clearOverrides, SETTINGS_KEPT_WARNING, SettingsChangedError, settingsMacKey, SettingsStore, writeOverrides } from '../src/settings.js';
+import { clearOverrides, resetOverrides, SETTINGS_KEPT_WARNING, SettingsChangedError, settingsMacKey, SettingsOlderError, SettingsStore, writeOverrides } from '../src/settings.js';
 import { LOCK_STALE_MS, StateLockError, TradeState, type PendingTx } from '../src/state.js';
 import vectors from './fixtures/seaport-vectors.json' with { type: 'json' };
 import { cancelLogs, COLLECTION, confirmIdOf, ETH, fulfilledLog, harness, MAINNET_FEE_RECIPIENT, makeTransport, newChainState, OTHER_SELLER, TEST_ADDRESS, TEST_KEY, testKeyFile, type Harness } from './helpers.js';
@@ -567,6 +567,42 @@ describe('settings are read again before every preview, execute and update (L597
     expect(back.maxTradesPerDay).toBe(10);
   });
 
+  it('takes the setup values again at the next call once setup reset the chat changes', async () => {
+    const { first, second, file } = twoClients();
+    await first.call('update_limits', { maxBuyEth: '0.5' });
+    expect((await second.call('preview_buy', { chainId: 1, askIds: [vectorAskId] })).isError).toBe(true);
+    resetOverrides(first.ctx.config.stateDir, settingsMacKey(loadWallet({ OSWIKI_WALLET_KEY_FILE: testKeyFile() }).stateKey));
+    expect(readFileSync(file, 'utf8')).toContain('"env":{},');
+    expect(readFileSync(file, 'utf8')).toContain('"rev":2,');
+    expect((await second.call('preview_buy', { chainId: 1, askIds: [vectorAskId] })).isError).toBe(false);
+    expect(second.ctx.config.maxBuyWei[1]).toBe(1000n * ETH);
+    expect(second.settings.overrides).toEqual({});
+    expect(second.settings.warning).toBeNull();
+    await first.call('update_limits', { maxTradesPerDay: 10 });
+    expect(readFileSync(file, 'utf8')).toContain('"rev":3,');
+  });
+
+  it('never writes over a signed file that is older than the settings in force, so a change made in it is not lost unseen', async () => {
+    const { first, second, file } = twoClients();
+    await first.call('update_limits', { maxBuyEth: '2' });
+    await first.call('update_limits', { maxBuyEth: '0.5' });
+    await second.call('wallet_status');
+    clearOverrides(first.ctx.config.stateDir);
+    const started = freshStore(first);
+    started.load();
+    started.save({ OSWIKI_MAX_TRADES_PER_DAY: '3' }, {});
+    const written = readFileSync(file, 'utf8');
+    expect(written).toContain('"rev":1,');
+
+    const refused = await second.call('update_limits', { maxCancelsPerDay: 5 });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toBe(`Error: ${new SettingsOlderError().message}`);
+    expect(readFileSync(file, 'utf8')).toBe(written);
+    expect(second.ctx.config.maxBuyWei[1]).toBe(ETH / 2n);
+    expect(second.settings.warning).toBe(SETTINGS_KEPT_WARNING);
+    expect(freshStore(first).load().maxTradesPerDay).toBe(3);
+  });
+
   it('a client that never held chat changes follows a file that is not there', async () => {
     const { second } = twoClients();
     expect((await second.call('wallet_status')).isError).toBe(false);
@@ -594,12 +630,11 @@ describe('settings are read again before every preview, execute and update (L597
     }
     expect(freshStore(first).load().maxBuyWei[1]).toBe(2n * ETH);
 
-    expect((await second.call('update_limits', { maxTradesPerDay: 10 })).isError).toBe(false);
-    expect(readFileSync(file, 'utf8')).toContain('"rev":3,');
-    expect(second.settings.warning).toBeNull();
-    const kept = freshStore(first).load();
-    expect(kept.maxBuyWei[1]).toBe(ETH / 2n);
-    expect(kept.maxTradesPerDay).toBe(10);
+    const refused = await second.call('update_limits', { maxTradesPerDay: 10 });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('is older than the settings this oswiki-sign runs with');
+    expect(readFileSync(file, 'utf8')).toBe(beforeTheCount);
+    expect(second.ctx.config.maxBuyWei[1]).toBe(ETH / 2n);
   });
 
   it('refuses a count or a second signature that does not belong to the file', () => {
@@ -634,6 +669,33 @@ describe('settings are read again before every preview, execute and update (L597
     const after = await previewBuy(second);
     expect(after).toContain('AUTONOMOUS - CONFIRMATION OFF');
     expect((await second.call('execute', { confirmId: confirmIdOf(after) })).text).not.toContain(MODE_CHANGED_REFUSAL);
+  });
+
+  it('holds the same when the mode changes while the execute is under way', async () => {
+    const { second } = twoClients();
+    const before = await previewBuy(second);
+    const asked = recorder();
+    second.handler.confirmer = asked;
+    const check = second.ctx.state.check.bind(second.ctx.state);
+    second.ctx.state.check = (...args) => {
+      check(...args);
+      second.ctx.config = { ...second.ctx.config, confirmMode: 'off' };
+    };
+    const executed = await second.call('execute', { confirmId: confirmIdOf(before) });
+    expect(executed.isError).toBe(true);
+    expect(executed.text).toContain(MODE_CHANGED_REFUSAL);
+    expect(asked.asked).toHaveLength(0);
+    expect(second.chain.sent).toHaveLength(0);
+  });
+
+  it('drops a preview during which the mode changed', async () => {
+    const { second } = twoClients();
+    const running = second.call('preview_buy', { chainId: 1, askIds: [vectorAskId] });
+    second.ctx.config = { ...second.ctx.config, confirmMode: 'off' };
+    const preview = await running;
+    expect(preview.isError).toBe(true);
+    expect(preview.text).toContain(MODE_CHANGED_DURING_PREVIEW);
+    expect(preview.text).not.toContain('confirmId');
   });
 
   it('SettingsStore.save refuses a base the file no longer holds and writes over a file that fails its check', () => {

@@ -96,11 +96,24 @@ export function writeOverrides(stateDir: string, macKey: Uint8Array, overrides: 
   atomicWrite(stateDir, settingsFile(stateDir), `${text.slice(0, -1)},"mac":"${mac(macKey, text)}","rev":${rev},"mac2":"${mac(macKey, body(overrides, rev))}"}`);
 }
 
+/** For a wallet that was replaced: its file is signed with a key no signer started from now on holds. */
 export function clearOverrides(stateDir: string): void {
   rmSync(settingsFile(stateDir), { force: true });
 }
 
+/** Setup's reset: a signed file without changes, one count above the one it replaces, so a running signer takes it as the newest. */
+export function resetOverrides(stateDir: string, macKey: Uint8Array): void {
+  writeOverrides(stateDir, macKey, {}, readOverrides(stateDir, macKey).rev + 1);
+}
+
 export const SETTINGS_KEPT_WARNING = 'WARNING: ~/.oswiki-sign/settings.json is gone, older than the one this signer last read, could not be read or failed its integrity check, so it is ignored and the settings that were in force before it changed stay in force. An approved update_limits change writes it anew.';
+
+export class SettingsOlderError extends Error {
+  constructor() {
+    super('~/.oswiki-sign/settings.json is older than the settings this oswiki-sign runs with (an old copy was put back, or the file was deleted and written again), so this change was not applied and the file was left as it is. Nothing was changed. Restart the AI client to take the file as it is now, check the values with wallet_status, then make the change again.');
+    this.name = 'SettingsOlderError';
+  }
+}
 
 export class SettingsChangedError extends Error {
   constructor() {
@@ -175,11 +188,12 @@ export class SettingsStore {
     return this.overrides[key] ?? this.baseEnv[key];
   }
 
-  /** `base` is what `next` was built on: a file another client changed since then is never overwritten; one that fails its check or went back is. */
+  /** `base` is what `next` was built on. A signed file is never written over unseen: not one another client changed since then, not an older one. One that fails its check is. */
   save(next: Overrides, base: Overrides): Config {
     return withFileLock(this.stateDir, this.lockFile, () => {
       const config = this.preview(next);
       const read = readOverrides(this.stateDir, this.macKey);
+      if (read.warning === null && !read.missing && read.rev < this.rev) throw new SettingsOlderError();
       if (read.warning === null && !this.wentBack(read) && body(read.overrides) !== body(base)) throw new SettingsChangedError();
       const rev = Math.max(read.rev, this.rev) + 1;
       writeOverrides(this.stateDir, this.macKey, next, rev);

@@ -223,6 +223,8 @@ function descriptions(mode: ConfirmMode): Record<ToolName, string> {
   };
 }
 
+export const MODE_CHANGED_DURING_PREVIEW = 'The confirmation mode changed while this preview was made, so it was dropped. Nothing was signed or sent. Preview again.';
+
 export const MODE_CHANGED_REFUSAL = 'The confirmation mode was switched to off after this preview. A preview made for the user\'s approval is not run without it. Nothing was signed or sent. Preview again.';
 
 export const NO_DIALOG_REFUSAL = [
@@ -445,7 +447,9 @@ export function createToolHandler(ctx: Ctx, scrub: Scrubber, options: { store?: 
 
   /** The card is what the dialog shows; the trailer after it is for the AI only and never reaches the dialog. */
   const withConfirm = async (preview: Promise<CardPreview<Plan>>): Promise<string> => {
+    const mode = ctx.config.confirmMode;
     const { text, plan, note = [] } = await preview;
+    if (ctx.config.confirmMode !== mode) throw new ConfirmError(MODE_CHANGED_DURING_PREVIEW);
     const notice = cardNotice(plan);
     let card = notice ? addCardWarning(text, notice) : text;
     if (plan.kind === 'listing' || plan.kind === 'accept' || plan.kind === 'sellBatch') {
@@ -455,7 +459,7 @@ export function createToolHandler(ctx: Ctx, scrub: Scrubber, options: { store?: 
       ctx.state.check(sell, limits);
       card = addCardText(card, `Today on ${chainLabel(chainId)} after this: ${sellBudgetText(ctx.state.usage(), limits, chainId, sell)}.`);
     }
-    previewedIn.set(plan, ctx.config.confirmMode);
+    previewedIn.set(plan, mode);
     const confirmId = store.create(plan, card);
     const dry = ctx.config.dryRun ? 'DRY RUN is on (OSWIKI_DRY_RUN=1): execute will only report, nothing is signed or sent.' : '';
     const trailer = plan.kind === 'transfer'
@@ -476,8 +480,13 @@ export function createToolHandler(ctx: Ctx, scrub: Scrubber, options: { store?: 
     if (decision !== 'confirmed') throw new ConfirmError('The user did not approve the send in the confirmation dialog. Nothing was sent. Do not retry unless the user asks again.');
   };
 
-  const requireHuman = async (summary: string, kind: Plan['kind'], confirmer: HumanConfirmer): Promise<void> => {
-    if (ctx.config.confirmMode === 'off') return;
+  /** The one place a trade may pass without a person: only in autonomous mode, and only a plan that was previewed in it. */
+  const requireHuman = async (summary: string, plan: Plan, confirmer: HumanConfirmer): Promise<void> => {
+    const kind = plan.kind;
+    if (ctx.config.confirmMode === 'off') {
+      if (previewedIn.get(plan) !== 'off') throw new ConfirmError(MODE_CHANGED_REFUSAL);
+      return;
+    }
     if (confirmer.available()) {
       let decision: HumanDecision;
       try {
@@ -494,14 +503,13 @@ export function createToolHandler(ctx: Ctx, scrub: Scrubber, options: { store?: 
 
   const execute = async (confirmId: string, confirmer: HumanConfirmer): Promise<string> => {
     const { plan, summary } = store.takeConfirmed(confirmId);
-    if (plan.kind !== 'transfer' && ctx.config.confirmMode === 'off' && previewedIn.get(plan) !== 'off') throw new ConfirmError(MODE_CHANGED_REFUSAL);
     if (ctx.config.dryRun) return `DRY RUN (OSWIKI_DRY_RUN=1): the ${plan.kind} plan was checked and nothing was signed or sent.`;
     const charge = chargeOf(plan);
     const limits = limitsOf(ctx.config);
     ctx.state.check(charge, limits);
     await assertNoPendingTx(ctx.chains, ctx.account, plan.chainId, ctx.now);
     if (plan.kind === 'transfer') await requireSendApproval(plan, summary, confirmer);
-    else await requireHuman(summary, plan.kind, confirmer);
+    else await requireHuman(summary, plan, confirmer);
     let committed = false;
     const commit = () => {
       if (committed) return;

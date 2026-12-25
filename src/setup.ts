@@ -11,7 +11,7 @@ import { ApiClient, ApiError, type FetchLike } from './api.js';
 import { SetupError } from './config.js';
 import { APECHAIN_ID, MAINNET_ID, OTHERDEED_CONTRACTS, type SupportedChainId } from './constants.js';
 import { loadWallet } from './secret.js';
-import { clearOverrides, readOverrides, settingsFile, settingsMacKey, type Overrides } from './settings.js';
+import { clearOverrides, readOverrides, resetOverrides, settingsFile, settingsMacKey, type Overrides } from './settings.js';
 import { compareVersions } from './update-check.js';
 
 export const SERVER_NAME = 'oswiki-sign';
@@ -512,13 +512,14 @@ async function chatOverridesStep(deps: SetupDeps, wallet: WalletResult): Promise
   if (!wallet.stateKey) return {};
   const stateDir = join(deps.home, '.oswiki-sign');
   if (!existsSync(settingsFile(stateDir))) return {};
-  const { overrides } = readOverrides(stateDir, settingsMacKey(wallet.stateKey));
+  const macKey = settingsMacKey(wallet.stateKey);
+  const { overrides } = readOverrides(stateDir, macKey);
   const entries = Object.entries(overrides);
   if (entries.length === 0) return {};
   deps.io.print(`Changed from the chat (these win over setup): ${entries.map(([key, value]) => `${key}=${value || '(unset)'}`).join(', ')}`);
   if (await askYesNo(deps.io, 'Keep the chat changes?', true)) return overrides;
-  clearOverrides(stateDir);
-  deps.io.print('Chat changes cleared. An oswiki-sign that is running keeps them until its AI client is restarted.');
+  resetOverrides(stateDir, macKey);
+  deps.io.print('Chat changes cleared.');
   return {};
 }
 
