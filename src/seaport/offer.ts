@@ -9,7 +9,7 @@ import {
   type SeaportCriteriaResolver,
   type SeaportFulfillment,
 } from '../abi.js';
-import { getOswikiFeeRecipient, OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, SIGNED_ZONE_V2_ADDRESS, WRAPPED_NATIVE, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
+import { isOswikiFeeRecipient, OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, SIGNED_ZONE_V2_ADDRESS, WRAPPED_NATIVE, ZERO_ADDRESS, ZERO_BYTES32 } from '../constants.js';
 import { assertZonePermission, orderHashFromAskId } from './fulfill.js';
 import { BlockedCollectionError, blockedSentence, MAX_ROYALTY_BPS, MAX_SEAPORT_FEE_BPS, readSeaportCounter, REQUIRED_FEE_BPS } from './listing.js';
 import {
@@ -112,14 +112,14 @@ export function assertOfferRequirements(
     throw new OfferRequirementsError(reason);
   };
   const currency = WRAPPED_NATIVE[input.chainId] ?? fail('unsupported chain');
-  const feeRecipient = getOswikiFeeRecipient(input.chainId).toLowerCase() as Address;
 
   if (!requirements || typeof requirements !== 'object') fail('missing requirements');
   if (requirements.seaport?.toLowerCase() !== SEAPORT_ADDRESS) fail('unexpected Seaport address');
   if (requirements.conduitKey?.toLowerCase() !== ZERO_BYTES32) fail('unexpected offer conduit key');
   if (requirements.sellerConduitKey?.toLowerCase() !== OPENSEA_CONDUIT_KEY) fail('unexpected seller conduit key');
   if (requirements.currency?.address?.toLowerCase() !== currency || requirements.currency.decimals !== 18) fail('unexpected currency');
-  if (requirements.feeRecipient?.toLowerCase() !== feeRecipient) fail('unexpected fee recipient');
+  if (!isOswikiFeeRecipient(input.chainId, requirements.feeRecipient)) fail('unexpected fee recipient');
+  const feeRecipient = requirements.feeRecipient.toLowerCase() as Address;
   if (requirements.feeBps !== REQUIRED_FEE_BPS) fail('unexpected fee');
   if (!Array.isArray(requirements.items) || requirements.items.length !== input.items.length) fail('item count mismatch');
   requirements.items.forEach((item, i) => {
@@ -298,7 +298,7 @@ function bidOrderFromBasic(params: Record<string, unknown>, fail: (reason: strin
 
 function assertBidOrder(
   order: SeaportOrderParametersStrict,
-  ctx: { kind: OfferKind; maker: string; contract: Address; tokenId: bigint; currency: Address; feeRecipient: string; amounts: GuardedOfferAmounts; allowSignedZone?: boolean },
+  ctx: { chainId: number; kind: OfferKind; maker: string; contract: Address; tokenId: bigint; currency: Address; amounts: GuardedOfferAmounts; allowSignedZone?: boolean },
   fail: (reason: string) => never,
 ): void {
   if (order.offerer !== ctx.maker.toLowerCase()) fail('offerer is not the bid maker');
@@ -332,7 +332,7 @@ function assertBidOrder(
   legs.forEach((leg, i) => {
     if (leg.itemType !== SEAPORT_ITEM_TYPE.ERC20 || leg.token !== ctx.currency || leg.identifierOrCriteria !== 0n) fail('payment legs must be the offer currency');
     if (leg.startAmount <= 0n || leg.startAmount !== leg.endAmount) fail('payment legs must be fixed');
-    if (leg.recipient === ctx.feeRecipient.toLowerCase()) {
+    if (isOswikiFeeRecipient(ctx.chainId, leg.recipient)) {
       if (i !== 0 || fee > 0n) fail('fee leg out of place');
       fee = leg.startAmount;
     } else {
@@ -403,13 +403,13 @@ function addressOr(value: string, fail: (reason: string) => never): Address {
 }
 
 interface OfferPairContext {
+  chainId: number;
   kind: OfferKind;
   maker: string;
   fulfiller: Address;
   contract: Address;
   tokenId: bigint;
   currency: Address;
-  feeRecipient: string;
   amounts: GuardedOfferAmounts;
   nowSeconds?: number;
 }
@@ -445,7 +445,7 @@ function checkOfferPair(
   } catch (err) {
     return fail((err as Error).message);
   }
-  assertBidOrder(bidOrder, { kind: ctx.kind, maker: ctx.maker, contract, tokenId, currency, feeRecipient: ctx.feeRecipient, amounts, allowSignedZone: true }, fail);
+  assertBidOrder(bidOrder, { chainId: ctx.chainId, kind: ctx.kind, maker: ctx.maker, contract, tokenId, currency, amounts, allowSignedZone: true }, fail);
   const signedZone = isSignedZone(bidOrder.zone);
   const now = ctx.nowSeconds ?? Math.floor(Date.now() / 1000);
   let permissionExpiry: number | null = null;
@@ -564,7 +564,6 @@ export function assertOswikiPair(pair: OswikiPairData, expected: OswikiPairExpec
   };
   if (!pair || typeof pair !== 'object') fail('missing pair data');
   const currency = WRAPPED_NATIVE[expected.chainId] ?? fail('unsupported chain');
-  const feeRecipient = getOswikiFeeRecipient(expected.chainId).toLowerCase();
   const fulfiller = addressOr(expected.fulfiller, fail);
   const contract = addressOr(expected.contract, fail);
   const maker = addressOr(expected.maker, fail);
@@ -577,7 +576,7 @@ export function assertOswikiPair(pair: OswikiPairData, expected: OswikiPairExpec
 
   const checked = checkOfferPair(
     { bid: pair.advancedOrder, mirror: pair.mirrorOrder, criteriaResolvers: pair.criteriaResolvers, fulfillments: pair.fulfillments },
-    { kind, maker, fulfiller, contract, tokenId, currency, feeRecipient, amounts, nowSeconds: expected.nowSeconds },
+    { chainId: expected.chainId, kind, maker, fulfiller, contract, tokenId, currency, amounts, nowSeconds: expected.nowSeconds },
     fail,
   );
   const [order, mirror] = checked.orders;
@@ -613,7 +612,6 @@ export function assertOswikiSeaportOffer(data: AcceptOfferData, expected: OfferA
   };
   if (!data || typeof data !== 'object') fail('missing accept data');
   const currency = WRAPPED_NATIVE[expected.chainId] ?? fail('unsupported chain');
-  const feeRecipient = getOswikiFeeRecipient(expected.chainId).toLowerCase();
   const fulfiller = addressOr(expected.fulfiller, fail);
   const contract = addressOr(expected.contract, fail);
   const tokenId = UINT_RE.test(expected.tokenId) ? BigInt(expected.tokenId) : fail('invalid token id');
@@ -632,7 +630,7 @@ export function assertOswikiSeaportOffer(data: AcceptOfferData, expected: OfferA
     if (data.method !== 'fulfillBasicOrder_efficient_6GL6yc') fail('item offers fill through the basic route');
     const params = data.basicOrderParameters ?? fail('missing basic order parameters');
     const bidOrder = bidOrderFromBasic(params, fail);
-    assertBidOrder(bidOrder, { kind: 'item', maker: expected.maker, contract, tokenId, currency, feeRecipient, amounts }, fail);
+    assertBidOrder(bidOrder, { chainId: expected.chainId, kind: 'item', maker: expected.maker, contract, tokenId, currency, amounts }, fail);
     if (!sameAddress(params.fulfillerConduitKey, OPENSEA_CONDUIT_KEY)) fail('fulfillerConduitKey must be the OpenSea key');
     if (smallInt(params.totalOriginalAdditionalRecipients) !== bidOrder.consideration.length - 1) fail('totalOriginalAdditionalRecipients mismatch');
     if (typeof params.signature !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(params.signature)) fail('missing signature');
@@ -646,7 +644,7 @@ export function assertOswikiSeaportOffer(data: AcceptOfferData, expected: OfferA
     const [bid, mirror] = data.orders as [unknown, unknown];
     const pair = checkOfferPair(
       { bid, mirror, criteriaResolvers: data.criteriaResolvers, fulfillments: data.fulfillments },
-      { kind, maker: expected.maker, fulfiller, contract, tokenId, currency, feeRecipient, amounts, nowSeconds: expected.nowSeconds },
+      { chainId: expected.chainId, kind, maker: expected.maker, fulfiller, contract, tokenId, currency, amounts, nowSeconds: expected.nowSeconds },
       fail,
     );
     if (!sameAddress(data.recipient, fulfiller)) fail('recipient must be you');

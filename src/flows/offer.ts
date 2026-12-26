@@ -3,7 +3,7 @@ import { encodeFunctionData, type Address } from 'viem';
 import { WRAPPED_NATIVE_ABI } from '../abi.js';
 import { ApiError } from '../api.js';
 import { sendGuardedTx } from '../chain.js';
-import { getOswikiFeeRecipient, NATIVE_SYMBOL, SEAPORT_ADDRESS, WRAPPED_NATIVE, WRAPPED_SYMBOL, ZERO_BYTES32, type SupportedChainId } from '../constants.js';
+import { isOswikiFeeRecipient, NATIVE_SYMBOL, SEAPORT_ADDRESS, WRAPPED_NATIVE, WRAPPED_SYMBOL, ZERO_BYTES32, type SupportedChainId } from '../constants.js';
 import { native, parsePositiveAmount, wrapped } from '../format.js';
 import { bpsLabel, Card, inDays, percentLabel, shortHex, type CardPreview } from '../format-card.js';
 import {
@@ -46,13 +46,14 @@ export interface OfferPlan {
   /** The collection takes offers only through Yuga's signed zone. */
   signedZone: boolean;
   zoneHash?: string;
+  feeRecipient: Address;
   orders: OrderComponents[];
 }
 
 const DEFAULT_OFFER_DAYS = 7;
 
 /** Last check before an offer is signed: WETH/WAPE to Seaport only (conduit 0), zone 0 FULL_OPEN or the signed zone FULL_RESTRICTED, fixed amount. */
-function assertOwnOffer(order: OrderComponents, plan: Pick<OfferPlan, 'chainId' | 'wallet' | 'contract' | 'amountWei' | 'signedZone' | 'zoneHash'>): void {
+function assertOwnOffer(order: OrderComponents, plan: Pick<OfferPlan, 'chainId' | 'wallet' | 'contract' | 'amountWei' | 'signedZone' | 'zoneHash' | 'feeRecipient'>): void {
   const currency = WRAPPED_NATIVE[plan.chainId];
   const fail = (reason: string): never => {
     throw new OfferRequirementsError(reason);
@@ -64,7 +65,8 @@ function assertOwnOffer(order: OrderComponents, plan: Pick<OfferPlan, 'chainId' 
   if (order.consideration[0]?.token !== plan.contract || order.consideration[0]?.recipient !== plan.wallet) fail('the NFT must come to this wallet');
   const fee = order.consideration[1];
   const expectedFee = (plan.amountWei * BigInt(REQUIRED_FEE_BPS)) / 10000n;
-  if (!fee || fee.token !== currency || fee.recipient !== getOswikiFeeRecipient(plan.chainId).toLowerCase() || fee.startAmount !== expectedFee || expectedFee <= 0n) fail('the OSWiki fee leg must be exactly 1% to the known fee recipient');
+  if (!fee || fee.token !== currency || fee.recipient !== plan.feeRecipient || !isOswikiFeeRecipient(plan.chainId, fee.recipient) || fee.startAmount !== expectedFee || expectedFee <= 0n) fail('the OSWiki fee leg must be exactly 1% to the known fee recipient');
+  if (order.consideration.slice(2).some(leg => isOswikiFeeRecipient(plan.chainId, leg.recipient))) fail('fee leg out of place');
 }
 
 /** Own active OSWiki offers from /v1/bids, null when they cannot be added up. */
@@ -152,7 +154,7 @@ export async function previewOffer(ctx: Ctx, input: OfferInput): Promise<CardPre
     signedZone: requirement.signedZone,
     zoneHash: requirement.zoneHash,
   }));
-  const plan: OfferPlan = { kind: 'offer', chainId, wallet: offerer, offerKind, contract, tokenId, amountWei, quantity, counter: funding.counter, wrapWei, requiredAllowanceWei, signedZone: requirement.signedZone, zoneHash: requirement.zoneHash, orders };
+  const plan: OfferPlan = { kind: 'offer', chainId, wallet: offerer, offerKind, contract, tokenId, amountWei, quantity, counter: funding.counter, wrapWei, requiredAllowanceWei, signedZone: requirement.signedZone, zoneHash: requirement.zoneHash, feeRecipient: checked.feeRecipient, orders };
   for (const order of orders) assertOwnOffer(order, plan);
 
   const name = collectionName || shortHex(contract);

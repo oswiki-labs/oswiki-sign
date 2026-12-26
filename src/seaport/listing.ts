@@ -3,7 +3,7 @@ import type { Address, PublicClient } from 'viem';
 import { NFT_ABI, SEAPORT_GET_COUNTER_ABI } from '../abi.js';
 import {
   APECHAIN_MIN_FEE_BPS,
-  getOswikiFeeRecipient,
+  isOswikiFeeRecipient,
   OPENSEA_CONDUIT_ADDRESS,
   OPENSEA_CONDUIT_KEY,
   OSWIKI_FEE_BPS,
@@ -102,7 +102,7 @@ export function assertSeaportRequirements(requirements: SeaportRequirements, cha
   if (requirements.seaport?.toLowerCase() !== SEAPORT_ADDRESS) fail('unexpected Seaport address');
   if (requirements.conduitKey?.toLowerCase() !== OPENSEA_CONDUIT_KEY) fail('unexpected conduit key');
   if (requirements.conduit?.toLowerCase() !== OPENSEA_CONDUIT_ADDRESS) fail('unexpected conduit');
-  if (requirements.feeRecipient?.toLowerCase() !== getOswikiFeeRecipient(chainId).toLowerCase()) fail('unexpected fee recipient');
+  if (!isOswikiFeeRecipient(chainId, requirements.feeRecipient)) fail('unexpected fee recipient');
   if (requirements.feeBps !== REQUIRED_FEE_BPS) fail('unexpected fee');
   if (!Array.isArray(requirements.items) || requirements.items.length !== itemCount) fail('item count mismatch');
 }

@@ -1,7 +1,7 @@
 import type { Address } from 'viem';
 
 import { sendGuardedTx } from '../chain.js';
-import { getOswikiFeeRecipient, SEAPORT_ADDRESS, type SupportedChainId } from '../constants.js';
+import { isOswikiFeeRecipient, SEAPORT_ADDRESS, type SupportedChainId } from '../constants.js';
 import { wrapped } from '../format.js';
 import { Card, percentLabel, shortHex, type CardPreview } from '../format-card.js';
 import { findOfferFulfilledEvent, orderHashFromAskId, revertMessage } from '../seaport/fulfill.js';
@@ -40,8 +40,7 @@ export interface RoyaltySubject {
 }
 
 export function royaltyLeg(consideration: SeaportConsiderationItem[], chainId: SupportedChainId): { recipient: Address | null; wei: bigint } {
-  const fee = getOswikiFeeRecipient(chainId).toLowerCase();
-  const leg = consideration.slice(1).find(entry => entry.recipient !== fee);
+  const leg = consideration.slice(1).find(entry => !isOswikiFeeRecipient(chainId, entry.recipient));
   return leg ? { recipient: leg.recipient.toLowerCase() as Address, wei: leg.startAmount } : { recipient: null, wei: 0n };
 }
 

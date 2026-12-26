@@ -29,9 +29,22 @@ export const OSWIKI_FEE_BPS = 100;
 export const APECHAIN_MIN_FEE_BPS = 100;
 export const OSWIKI_FEE_RECIPIENT = '0x3a1d5441892ea68e7b0dc79ed849a0f5db0b1504';
 export const OSWIKI_FEE_RECIPIENT_APECHAIN = '0x70A5Af9ff16b9C436dBe6C1796930F4e1795abC6';
+export const OSWIKI_FEE_COLLECTOR_APECHAIN = '0x9B7F795eA2FD78ae69Ec85592FFa49c29C9C8659';
+
+const OSWIKI_FEE_RECIPIENTS: Record<number, readonly string[]> = {
+  [MAINNET_ID]: [OSWIKI_FEE_RECIPIENT],
+  [APECHAIN_ID]: [OSWIKI_FEE_RECIPIENT_APECHAIN, OSWIKI_FEE_COLLECTOR_APECHAIN],
+};
 
 export function getOswikiFeeRecipient(chainId: number): string {
   return chainId === APECHAIN_ID ? OSWIKI_FEE_RECIPIENT_APECHAIN : OSWIKI_FEE_RECIPIENT;
+}
+
+/** Any of the chain's fee recipients: open orders may name either one. */
+export function isOswikiFeeRecipient(chainId: number, address: unknown): boolean {
+  if (typeof address !== 'string') return false;
+  const wanted = address.toLowerCase();
+  return OSWIKI_FEE_RECIPIENTS[chainId]?.some(recipient => recipient.toLowerCase() === wanted) ?? false;
 }
 
 export function isSupportedChain(chainId: unknown): chainId is SupportedChainId {

@@ -2,7 +2,7 @@ import type { Address } from 'viem';
 
 import { ApiError } from '../api.js';
 import { sendGuardedTx } from '../chain.js';
-import { getOswikiFeeRecipient, OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, ZERO_ADDRESS, type SupportedChainId } from '../constants.js';
+import { getOswikiFeeRecipient, isOswikiFeeRecipient, OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, SEAPORT_ADDRESS, ZERO_ADDRESS, type SupportedChainId } from '../constants.js';
 import { native, parsePositiveAmount } from '../format.js';
 import { bpsLabel, Card, inDays, percentLabel, shortHex, type CardPreview } from '../format-card.js';
 import { cancelledOrderHashes } from '../seaport/fulfill.js';
@@ -67,6 +67,7 @@ export interface ListingPlan {
   approvals: Address[];
   cancels: SeaportCancelTarget[];
   orders: OrderComponents[];
+  feeRecipient: string;
   twins: Array<OrderComponents | null>;
   twinRoyalties: TwinRoyalty[];
   sellWei: bigint;
@@ -92,8 +93,8 @@ function sameListedItem(order: OrderComponents, contract: string, tokenId: strin
   return order.offer.length === 1 && !!offer && offer.itemType === SEAPORT_ITEM_TYPE.ERC721 && offer.token === contract.toLowerCase() && offer.identifierOrCriteria === BigInt(tokenId);
 }
 
-/** Last check before a listing is signed: our own layout, our fee recipient, bounded fee and royalty. */
-export function assertOwnListingOrder(order: OrderComponents, expected: { chainId: number; offerer: string; contract: string; tokenId: string; quantity: bigint; unitPriceWei: bigint; signedZone?: boolean; zoneHash?: string }): void {
+/** Last check before a listing is signed: our own layout, the one fee recipient it was built with, bounded fee and royalty. */
+export function assertOwnListingOrder(order: OrderComponents, expected: { chainId: number; offerer: string; contract: string; tokenId: string; quantity: bigint; unitPriceWei: bigint; signedZone?: boolean; zoneHash?: string; feeRecipient?: string }): void {
   const fail = (reason: string): never => {
     throw new ListingRequirementsError(reason);
   };
@@ -115,7 +116,8 @@ export function assertOwnListingOrder(order: OrderComponents, expected: { chainI
   const [seller, ...legs] = order.consideration;
   if (!seller || seller.recipient !== offerer) fail('first payment must go to this wallet');
   if (legs.length > 2) fail('too many payment legs');
-  const feeRecipient = getOswikiFeeRecipient(expected.chainId).toLowerCase();
+  const feeRecipient = (expected.feeRecipient ?? getOswikiFeeRecipient(expected.chainId)).toLowerCase();
+  if (!isOswikiFeeRecipient(expected.chainId, feeRecipient)) fail('unexpected fee recipient');
   for (const leg of order.consideration) {
     if (leg.itemType !== 0 || leg.token !== ZERO_ADDRESS || leg.startAmount !== leg.endAmount || leg.startAmount <= 0n) fail('payments must be fixed native amounts');
   }
@@ -123,7 +125,7 @@ export function assertOwnListingOrder(order: OrderComponents, expected: { chainI
   const expectedFee = ((expected.unitPriceWei * BigInt(REQUIRED_FEE_BPS)) / 10000n) * expected.quantity;
   if (!fee || fee.recipient !== feeRecipient || fee.startAmount !== expectedFee || expectedFee <= 0n) fail('the OSWiki fee leg must be exactly 1% to the known fee recipient');
   for (const leg of legs.slice(1)) {
-    if (leg.recipient === feeRecipient) fail('fee leg out of place');
+    if (isOswikiFeeRecipient(expected.chainId, leg.recipient)) fail('fee leg out of place');
     if (leg.startAmount * 10000n > total * BigInt(MAX_ROYALTY_BPS)) fail('royalty too high');
   }
 }
@@ -242,7 +244,7 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
       signedZone: item.signedZone,
       zoneHash: item.zoneHash,
     });
-    assertOwnListingOrder(order, { chainId, offerer, contract: item.contract, tokenId: item.tokenId, quantity: item.quantity, unitPriceWei: item.unitPriceWei, signedZone: item.signedZone, zoneHash: item.zoneHash });
+    assertOwnListingOrder(order, { chainId, offerer, contract: item.contract, tokenId: item.tokenId, quantity: item.quantity, unitPriceWei: item.unitPriceWei, signedZone: item.signedZone, zoneHash: item.zoneHash, feeRecipient: requirements.feeRecipient });
     orders.push(order);
 
     const check = checkListingPrice(refs, { chainId, contract: item.contract, tokenId: item.tokenId, unitPriceWei: item.unitPriceWei, nowMs: ctx.now() });
@@ -336,7 +338,7 @@ export async function previewListing(ctx: Ctx, input: ListingInput): Promise<Car
   }
 
   const approvalsNeeded = contracts.filter((_, i) => !approvals[i]);
-  const plan: ListingPlan = { kind: 'listing', chainId, wallet: offerer, counter, items, approvals: approvalsNeeded, cancels, orders, twins, twinRoyalties, sellWei: totalListed, belowFloorWei };
+  const plan: ListingPlan = { kind: 'listing', chainId, wallet: offerer, counter, items, approvals: approvalsNeeded, cancels, orders, feeRecipient: requirements.feeRecipient, twins, twinRoyalties, sellWei: totalListed, belowFloorWei };
 
   card.rule();
   if (items.length > 1) card.row('Listed total', native(totalListed, chainId)).row('You receive in total', native(totalSeller, chainId));
@@ -370,7 +372,7 @@ export async function executeListing(ctx: Ctx, plan: ListingPlan, commit: () => 
   const counter = await readSeaportCounter(client, offerer);
   if (counter !== plan.counter) throw new GuardError('Your Seaport counter changed since the preview. Run the preview again.');
   await Promise.all(plan.items.map(item => assertHolds(client, offerer, item)));
-  plan.orders.forEach((order, i) => assertOwnListingOrder(order, { chainId, offerer, contract: plan.items[i]!.contract, tokenId: plan.items[i]!.tokenId, quantity: plan.items[i]!.quantity, unitPriceWei: plan.items[i]!.unitPriceWei, signedZone: plan.items[i]!.signedZone, zoneHash: plan.items[i]!.zoneHash }));
+  plan.orders.forEach((order, i) => assertOwnListingOrder(order, { chainId, offerer, contract: plan.items[i]!.contract, tokenId: plan.items[i]!.tokenId, quantity: plan.items[i]!.quantity, unitPriceWei: plan.items[i]!.unitPriceWei, signedZone: plan.items[i]!.signedZone, zoneHash: plan.items[i]!.zoneHash, feeRecipient: plan.feeRecipient }));
   plan.twins.forEach((twin, i) => {
     if (twin) assertOpenSeaTwin(twin, plan.orders[i]!, plan.twinRoyalties[i]!);
   });
